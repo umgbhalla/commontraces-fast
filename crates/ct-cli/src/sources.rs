@@ -8,6 +8,7 @@ use jiff::{ToSpan, Zoned};
 
 use crate::env::Env;
 use crate::folders::{fnmatch, folder_in};
+use crate::guard::{safely, trip};
 use crate::sqlite::{self, Harness};
 
 /// One place a harness keeps sessions: a folder, and what is a session below it. In the pattern ** is any
@@ -292,7 +293,18 @@ pub fn discover(env: &Env, include_sub: bool, measured: bool) -> Discovered {
             .filter(|s| s.base.is_dir())
             .map(|s| {
                 scope.spawn(move || {
-                    s.files(include_sub).iter().map(|f| s.sessions(f, include_sub, measured)).collect::<Vec<_>>()
+                    // a bug costs the file it shows in
+                    let one = |f: &PathBuf| {
+                        let found = safely(|| {
+                            trip("discover", &f.to_string_lossy());
+                            s.sessions(f, include_sub, measured)
+                        });
+                        found.unwrap_or_else(|why| Err(format!("{}: {why}", f.display())))
+                    };
+                    match safely(|| s.files(include_sub)) {
+                        Ok(files) => files.iter().map(one).collect::<Vec<_>>(),
+                        Err(why) => vec![Err(format!("{}: {why}", s.base.display()))],
+                    }
                 })
             })
             .collect();

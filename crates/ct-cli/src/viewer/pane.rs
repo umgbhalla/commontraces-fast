@@ -175,6 +175,14 @@ impl Pane {
         }
     }
 
+    /// A bug showed while this session was on the screen: it isn't shown any more. False when there was none.
+    pub fn broke(&mut self, why: String) -> bool {
+        let Some(name) = self.name.clone() else { return false };
+        self.close();
+        (self.name, self.trouble) = (Some(name), Some(why));
+        true
+    }
+
     pub fn close(&mut self) {
         let (area, colour, turn, searches) = (self.area, self.colour, self.turn + 1, self.searches);
         *self = Pane { searches, area, colour, turn, ..Pane::default() };
@@ -929,6 +937,9 @@ impl Pane {
 
     /// What the screen shows: for each row a mark for what is picked, and its bytes.
     pub fn rows(&self) -> impl Iterator<Item = (bool, Option<Arc<str>>)> + '_ {
+        if !self.entries.is_empty() {
+            crate::guard::trip("draw", self.name.as_deref().unwrap_or_default());
+        }
         let mut i = self.offsets.partition_point(|o| *o <= self.top).saturating_sub(1);
         (self.top..self.top + self.area.height).map(move |line| {
             while self.offsets.get(i + 1).is_some_and(|next| *next <= line) {

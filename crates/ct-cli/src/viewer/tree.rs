@@ -12,6 +12,7 @@ use ct_sys::{how_it_matters, matters};
 
 use super::catalog::{Catalog, Database, Dir, Row, Stamp};
 use super::session::{Label, Title};
+use crate::guard::safely;
 use crate::sources::{Look, SMALLEST, Source};
 use crate::sqlite;
 
@@ -277,7 +278,8 @@ impl Tree {
                         };
                         drop(q);
                         let began = Instant::now();
-                        let looked = look(sources, &place);
+                        // one that isn't counted as done would be waited for for ever
+                        let looked = safely(|| look(sources, &place)).ok().flatten();
                         let mut next = Vec::new();
                         if let Some(l) = &looked {
                             for (dir, part) in &l.look.dirs {

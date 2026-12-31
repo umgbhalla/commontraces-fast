@@ -16,6 +16,7 @@ use crate::auto;
 use crate::config::{Choice, Config};
 use crate::env::{Env, write_private};
 use crate::folders::{absolute, folder_allowed};
+use crate::guard::safely;
 use crate::listing::{Cache, Info, info, now};
 use crate::out::{Done, line};
 use crate::say;
@@ -322,8 +323,7 @@ pub(crate) fn on_its_own(c: &mut Command) {
 
 /// This runs inside someone's agent: it says a line or nothing, never an error.
 pub fn hook(env: &Env, agent: Option<&str>) -> u8 {
-    std::panic::set_hook(Box::new(|_| {}));
-    let found = std::panic::catch_unwind(|| look_round(env, now())).unwrap_or_default();
+    let found = safely(|| look_round(env, now())).unwrap_or_default();
     let out = shaped(&found.line, agent);
     if found.go {
         spawn(&["auto", "run"]);

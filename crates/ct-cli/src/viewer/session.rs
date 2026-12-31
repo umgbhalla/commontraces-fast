@@ -14,6 +14,7 @@ use memchr::{memchr, memchr_iter, memrchr};
 use super::catalog::Stamp;
 use super::search::Query;
 use super::work::Thing;
+use crate::guard::trip;
 use crate::sqlite;
 
 /// What is read at once.
@@ -203,6 +204,7 @@ fn shown(r: &Row) -> usize {
 impl Session {
     /// Open one, as sources::Session names it. An error is in words.
     pub fn open(name: &str) -> Result<Session, String> {
+        trip("open", name);
         let (path, id) = sqlite::split_ref(name);
         let at = Path::new(path);
         let words = |e: &dyn std::fmt::Display| format!("It can't be read: {e}");
@@ -721,6 +723,7 @@ const HEAD: usize = 1024 * 1024;
 /// The folder a session ran in, and the first thing the person said. known is a title the harness keeps.
 #[must_use]
 pub fn label(name: &str, known: Option<&str>) -> Label {
+    trip("label", name);
     let first = |events: Vec<Event>| {
         let said = events.into_iter().find(|e| e.kind == Kind::User && !by_harness(e) && !e.text.trim().is_empty());
         said.map(|e| Title::Text(sqlite::title_line(&e.text)))

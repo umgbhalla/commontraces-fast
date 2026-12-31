@@ -792,3 +792,48 @@ fn looking_in_every_session() {
     v.keys("q");
     v.ends();
 }
+
+/// A bug in ct costs the session it shows in: the list, the other sessions and the terminal stay as they are.
+#[cfg(debug_assertions)]
+#[test]
+fn a_bug_costs_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for (i, name) in ["one", "buggy", "two"].into_iter().enumerate() {
+        put(home, &format!("{name}.jsonl"), &user(&format!("said in {name}"), "/w/x").repeat(3), 60 * (i as u64 + 1));
+    }
+    let bug = "ct has a bug at guard.rs:";
+    for (columns, place) in [(80, "open"), (80, "draw"), (160, "open"), (160, "draw")] {
+        let mut v = Viewer::with(home, columns, 24, &[("CT_TEST_BUG", place)]);
+        v.has("said in buggy");
+        v.keys("j\r");
+        v.has(bug);
+        // the next one is as always
+        v.keys("qj\r");
+        let s = v.until(place, |s| !s.contains(bug) && s.contains("you  1 Dec") && s.contains("said in two"));
+        assert!(!s.contains("quotes what"), "{s}");
+        v.keys(if columns == 80 { "qq" } else { "\u{3}" });
+        v.ends();
+    }
+    // looking in every session: the others are still looked in
+    let mut v = Viewer::with(home, 80, 24, &[("CT_TEST_BUG", "find")]);
+    v.has("said in buggy");
+    v.keys("ssaid in\r");
+    v.until("the two others", |s| {
+        s.contains("said in one") && s.contains("said in two") && !s.contains("said in buggy")
+    });
+    v.keys("\u{3}");
+    v.ends();
+    // a title that can't be read says so, and is read at the next start
+    std::fs::remove_dir_all(home.join(".cache")).unwrap();
+    let mut v = Viewer::with(home, 80, 24, &[("CT_TEST_BUG", "label")]);
+    let s = v.has(bug);
+    assert!(!s.contains("said in buggy"), "{s}");
+    v.has("said in two");
+    v.keys("q");
+    v.ends();
+    let mut v = Viewer::start(home, 80, 24);
+    v.has("said in buggy");
+    v.keys("q");
+    v.ends();
+}

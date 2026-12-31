@@ -16,6 +16,7 @@ use super::tree::{Change, Found, Listing, Tree};
 use super::watch::Watch;
 use super::work::{Labels, Msg};
 use crate::env::Env;
+use crate::guard::{safely, trip};
 use crate::sources::sources;
 
 /// What the keeper is told.
@@ -95,7 +96,10 @@ pub fn start(env: &Env, to: Sender<Msg>) -> (Sender<Note>, Arc<Labels>) {
             touched: HashSet::new(),
         };
         matters(Matters::Now); // the first screen waits for it
-        keeper.begin();
+        if safely(|| keeper.begin()).is_err() {
+            let _ = keeper.to.send(Msg::NoCatalog);
+            let _ = keeper.to.send(Msg::Checked);
+        }
         matters(Matters::Later);
         keeper.run(&notes, &env);
     });
@@ -112,7 +116,8 @@ pub fn stop(tell: &Sender<Note>) {
 
 impl Keeper {
     fn begin(&mut self) {
-        let old = self.file.as_ref().and_then(|f| Catalog::load(f, self.places)).map(Arc::new);
+        let old =
+            self.file.as_ref().and_then(|f| safely(|| Catalog::load(f, self.places)).ok().flatten()).map(Arc::new);
         if let Some(c) = old {
             let _ = self.to.send(Msg::Catalog(Arc::clone(&c)));
             self.tree.take(&c);
@@ -194,7 +199,11 @@ impl Keeper {
             for (d, how) in all.into_iter().zip(how) {
                 let Some(how) = how else { continue };
                 let began = Instant::now();
-                let listing = how.quick_sessions(std::path::Path::new(&*d.path)).map_err(|e| e.to_string());
+                let listing = safely(|| {
+                    trip("list", &d.path);
+                    how.quick_sessions(std::path::Path::new(&*d.path)).map_err(|e| e.to_string())
+                });
+                let listing = listing.unwrap_or_else(Err);
                 if me.send(Note::Listed(d, listing, began.elapsed())).is_err() {
                     return;
                 }
@@ -251,17 +260,18 @@ impl Keeper {
                         }
                         self.shown = shown;
                     }
-                    n => self.hear(n),
+                    // after a bug the next look puts it right
+                    n => drop(safely(|| self.hear(n))),
                 }
                 note = notes.try_recv().ok();
             }
             let now = Instant::now();
             if self.shown && now >= sweep_at {
-                self.sweep();
+                let _ = safely(|| self.sweep());
                 sweep_at = Instant::now() + SWEEP;
             }
             if !self.touched.is_empty() && now >= touch_at {
-                self.check_touched();
+                let _ = safely(|| self.check_touched());
                 touch_at = Instant::now() + TOUCH;
             }
             if saves && now >= save_at {

@@ -13,6 +13,7 @@ use super::session::{Label, Title};
 use super::text::{Style, Text};
 use super::tree::{Change, each, is_session};
 use crate::env::Env;
+use crate::guard::safely;
 use crate::sources::{self, SMALLEST};
 
 /// A session that isn't in the catalog as it is now.
@@ -446,6 +447,10 @@ impl List {
             };
             t.cut(width).line(column, colour)
         };
-        self.on_screen().map(row).collect()
+        let or_bug = |r| {
+            safely(|| row(r))
+                .unwrap_or_else(|bug| Text::of(Style::BAD, &format!(" {bug}")).cut(width).line(column, colour))
+        };
+        self.on_screen().map(or_bug).collect()
     }
 }

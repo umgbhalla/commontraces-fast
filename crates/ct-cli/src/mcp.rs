@@ -11,6 +11,7 @@ use crate::args::Narrow;
 use crate::config::{Choice, Config};
 use crate::env::Env;
 use crate::folders::{folder_allowed, folder_arg};
+use crate::guard::safely;
 use crate::listing::{Want, by_folder, sessions};
 use crate::out::{Progress, Stop};
 use crate::prepare::prepare;
@@ -251,7 +252,9 @@ fn answer(env: &Env, line: &str) -> Option<Map> {
         "tools/list" => dict! { "tools" => loads(TOOLS).unwrap_or(Value::Null) },
         "tools/call" => {
             let text = |t: String| vec![Value::from(dict! { "type" => "text", "text" => t })];
-            match call(env, params.at("name").as_str().unwrap_or(""), &Args(params.at("arguments"))) {
+            let name = params.at("name").as_str().unwrap_or("");
+            let did = safely(|| call(env, name, &Args(params.at("arguments"))));
+            match did.unwrap_or_else(|bug| Err(Not::Did(bug.into()))) {
                 Ok(t) => dict! { "content" => text(t) },
                 Err(Not::Did(why)) => dict! { "content" => text(format!("Error: {why}")), "isError" => true },
                 Err(Not::Asked(what)) => {

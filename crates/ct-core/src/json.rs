@@ -231,6 +231,13 @@ fn lone_of(c: char) -> Option<u16> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoneSurrogate(pub u16);
 
+impl LoneSurrogate {
+    /// The character that is in a text for it.
+    pub(crate) fn stand_in(&self) -> Option<char> {
+        char::from_u32(LONE + u32::from(self.0))
+    }
+}
+
 impl std::fmt::Display for LoneSurrogate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "it holds half of a character (\\u{:04x}), which can't be written as UTF-8", self.0)

@@ -9,6 +9,7 @@ pub mod config;
 pub mod env;
 pub mod folders;
 pub mod gitleaks;
+pub mod guard;
 pub mod listing;
 pub mod mcp;
 pub mod model;

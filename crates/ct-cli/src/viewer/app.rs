@@ -14,6 +14,7 @@ use super::text::{Style, Text};
 use super::tree::Change;
 use super::work::{Answer, Ask, Msg};
 use crate::env::Env;
+use crate::guard::safely;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -168,6 +169,18 @@ impl App {
 
     /// Take a message in. False when the screen stays as it is.
     pub fn handle(&mut self, msg: Msg) -> bool {
+        safely(|| self.take(msg)).unwrap_or_else(|bug| self.broke(bug))
+    }
+
+    /// The session that is open is the likeliest to have done it.
+    fn broke(&mut self, bug: String) -> bool {
+        if !self.pane.broke(bug.clone()) {
+            self.note = Some(bug);
+        }
+        true
+    }
+
+    fn take(&mut self, msg: Msg) -> bool {
         match msg {
             // while following, the rows that were added are asked for, and are what is shown
             Msg::Read(turn, answer @ Answer::Grown { .. }) => {
@@ -406,6 +419,13 @@ impl App {
 
     /// The screen as it is now. now is in Unix seconds.
     pub fn frame(&mut self, now: f64) -> Frame {
+        safely(|| self.draw(now)).unwrap_or_else(|bug| {
+            self.broke(bug);
+            self.draw(now)
+        })
+    }
+
+    fn draw(&mut self, now: f64) -> Frame {
         self.list.refresh();
         self.open_picked();
         let (columns, rows) = self.size;

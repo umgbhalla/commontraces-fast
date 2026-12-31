@@ -145,5 +145,8 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     }
     drop(screen);
     keeper::stop(&keeper);
+    if let Some(bug) = crate::guard::last() {
+        eprintln!("{bug}");
+    }
     Ok(())
 }

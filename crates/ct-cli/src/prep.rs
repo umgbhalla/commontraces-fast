@@ -10,6 +10,7 @@ use ct_core::{convert, pictures, trace};
 use ct_gitleaks::Report;
 
 use crate::env::Env;
+use crate::guard::{safely, trip};
 use crate::{gitleaks, model, sqlite};
 
 /// What the pass with gitleaks did.
@@ -62,6 +63,7 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 
 /// A session's messages with nothing taken out yet, its agent and its model. An error is in words.
 pub fn open(name: &str, images: bool) -> Result<convert::Session, String> {
+    trip("read", name);
     let (path, id) = sqlite::split_ref(name);
     let path = Path::new(path);
     if sqlite::is_database(path) {
@@ -75,6 +77,16 @@ pub fn open(name: &str, images: bool) -> Result<convert::Session, String> {
 
 /// Clean a session. use_model is as for model::step. say hears what is being done when it can take long.
 pub fn prep(
+    env: &Env,
+    name: &str,
+    images: bool,
+    use_model: Option<bool>,
+    say: &mut dyn FnMut(&str),
+) -> Result<Cleaned, String> {
+    safely(|| clean(env, name, images, use_model, say))?
+}
+
+fn clean(
     env: &Env,
     name: &str,
     images: bool,

@@ -14,9 +14,10 @@ use super::catalog::{Catalog, Stamp};
 use super::index::{self, Hints, Index};
 use super::keeper::Note;
 use super::search::Query;
-use super::session::{Label, News, Row, Session, Window, label};
+use super::session::{Label, News, Row, Session, Title, Window, label};
 use super::tree::{Change, Want};
 use crate::env::Env;
+use crate::guard::safely;
 use crate::prep::{Pass, prep};
 use crate::sqlite::DbRow;
 
@@ -269,20 +270,22 @@ fn read(env: &Env, asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
                     continue;
                 }
                 Ask::Look => continue,
-                Ask::Search { turn, search, query } => {
-                    open.search(turn, search, query, to);
-                    continue;
-                }
-                Ask::Clean { turn, name } => {
-                    open.leave();
-                    clean(env.clone(), turn, name, me.clone(), to.clone());
-                    continue;
-                }
-                Ask::Cleaned { turn, name, made } => open.cleaned(turn, &name, made),
-                Ask::Indexed(which, index) => open.indexed(which, index),
-                a => open.answer(a).into_iter().collect(),
+                a => safely(|| match a {
+                    Ask::Search { turn, search, query } => {
+                        open.search(turn, search, query, to);
+                        vec![]
+                    }
+                    Ask::Clean { turn, name } => {
+                        open.leave();
+                        clean(env.clone(), turn, name, me.clone(), to.clone());
+                        vec![]
+                    }
+                    Ask::Cleaned { turn, name, made } => open.cleaned(turn, &name, made),
+                    Ask::Indexed(which, index) => open.indexed(which, index),
+                    a => open.answer(a).into_iter().collect(),
+                }),
             };
-            if !say(answers) {
+            if !say(answers.unwrap_or_else(|bug| open.broke(bug))) {
                 return;
             }
         }
@@ -291,8 +294,8 @@ fn read(env: &Env, asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
             look_at = look_at.min(rest_until);
         } else if look {
             let began = Instant::now();
-            let answers: Vec<_> = open.look().into_iter().chain(std::mem::take(&mut open.more)).collect();
-            if !say(answers) {
+            let answers = safely(|| open.look().into_iter().chain(std::mem::take(&mut open.more)).collect());
+            if !say(answers.unwrap_or_else(|bug| open.broke(bug))) {
                 return;
             }
             rest_until = Instant::now() + 4 * began.elapsed();
@@ -311,7 +314,8 @@ fn read(env: &Env, asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
                         next = Some(a);
                         break;
                     }
-                    Err(_) => open.preload(name),
+                    // a bug in it shows when it is opened
+                    Err(_) => drop(safely(|| open.preload(name))),
                 }
             }
         }
@@ -406,6 +410,12 @@ impl Reader {
         };
         self.start_over();
         answer
+    }
+
+    /// A bug showed in the session that is open.
+    fn broke(&mut self, bug: String) -> Vec<(u64, Answer)> {
+        self.leave();
+        vec![(self.wanted.load(Ordering::Relaxed), Answer::Failed(bug))]
     }
 
     /// Leave the session that is open.
@@ -571,15 +581,15 @@ impl Reader {
                     let _ = to.send(Msg::Read(turn, Answer::Hits { search, hits, left: Some(left) }));
                 }
             };
-            let done = match file {
+            let done = safely(|| match file {
                 Some((f, format)) => q.in_file(&f, format, 0..size, &stop, &mut give),
                 None => match rows {
                     Ok(s) => s.search_rows(0..size.min(s.size), &q, &stop, &mut give),
                     Err(e) => Err(std::io::Error::other(e)),
                 },
-            };
+            });
             // what can't be read has no more hits
-            if done.is_err() || size == 0 {
+            if !matches!(done, Ok(Ok(()))) || size == 0 {
                 give(vec![], 0);
             }
         });
@@ -594,7 +604,7 @@ impl Reader {
         std::thread::spawn(move || {
             matters(Matters::Later);
             let stop = || which.load(Ordering::Relaxed) != mine || me.wanted.load(Ordering::Relaxed) > turn;
-            if let Some(index) = index::build(&file, format, 0, size, &stop) {
+            if let Ok(Some(index)) = safely(|| index::build(&file, format, 0, size, &stop)) {
                 me.send(Ask::Indexed(mine, index));
             }
         });
@@ -705,9 +715,17 @@ impl Labels {
                     matters(Matters::Later);
                     loop {
                         let some = take(&all);
-                        let read = some.iter().map(|w| (w, label(&w.name, w.known.as_deref())));
-                        let read: Vec<_> = read.map(|(w, l)| (Arc::clone(&w.name), w.stamp, l)).collect();
-                        let shown = read.iter().map(|(n, _, l)| (Arc::clone(n), l.clone())).collect();
+                        let (mut read, mut shown) = (vec![], vec![]);
+                        for w in some {
+                            match safely(|| label(&w.name, w.known.as_deref())) {
+                                Ok(l) => {
+                                    shown.push((Arc::clone(&w.name), l.clone()));
+                                    read.push((w.name, w.stamp, l));
+                                }
+                                // the keeper isn't told, so it is read again at the next start
+                                Err(bug) => shown.push((w.name, Label { folder: None, title: Title::Text(bug) })),
+                            }
+                        }
                         if to.send(Msg::Labels(shown)).is_err() {
                             return;
                         }

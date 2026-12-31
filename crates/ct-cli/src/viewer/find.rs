@@ -17,6 +17,7 @@ use super::catalog::Stamp;
 use super::search::{Buffers, Query};
 use super::session::{FORMAT_HEAD, Session, format_of, line_start, read, trace, whole};
 use super::work::Msg;
+use crate::guard::{safely, trip};
 use crate::sqlite;
 
 const THREADS: usize = 4;
@@ -123,6 +124,7 @@ fn look(
     b: &mut Buffers,
     stop: &(impl Fn() -> bool + Sync),
 ) -> std::io::Result<Look> {
+    trip("find", name);
     let path = sqlite::split_ref(name).0;
     if path.len() != name.len() || sqlite::is_database(Path::new(path)) {
         return by_rows(q, name, stop);
@@ -253,8 +255,14 @@ impl All {
             loop {
                 let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| !stop()) else { return };
                 let done = match job {
-                    Job::One(i) => Done::One(*i, look(&q, &some[*i].0, before[*i].as_ref(), &mut b, &stop)),
-                    Job::Part(all, n) => Done::Part(all, sweep(&q, all, *n, &stop)),
+                    Job::One(i) => {
+                        let found = safely(|| look(&q, &some[*i].0, before[*i].as_ref(), &mut b, &stop));
+                        Done::One(*i, found.unwrap_or_else(|why| Err(std::io::Error::other(why))))
+                    }
+                    Job::Part(all, n) => {
+                        let found = safely(|| sweep(&q, all, *n, &stop));
+                        Done::Part(all, found.unwrap_or_else(|why| Err(sqlite::Error::Other(why))))
+                    }
                 };
                 if to.send(done).is_err() {
                     return;

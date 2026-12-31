@@ -1,6 +1,6 @@
 //! ct list: the sessions on this machine as rows, newest first, and what is remembered about each between runs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ use crate::args::{ListArgs, Narrow};
 use crate::config::{Choice, Config};
 use crate::env::{Env, write_private};
 use crate::folders::{folder_allowed, folder_arg, folder_matches};
+use crate::guard::{safely, trip};
 use crate::out::{Done, Progress, Stop, json, json_lines, plain};
 use crate::sources::{Session, age, agent_matches, discover, parse_when, session_folder, sources};
 use crate::viewer::session::{Title, label};
@@ -25,7 +26,7 @@ use crate::viewer::{keeper, work::Msg};
 use crate::{prep, say, sqlite};
 
 /// Raised when what is kept about a session changes, so that all of them are read again.
-const KEPT: u32 = 2;
+const KEPT: u32 = 3;
 /// A session in a file larger than this is read row by row. Whole, it takes some eight times its size in memory.
 const WHOLE: u64 = 64 << 20;
 /// Then only the ends of a text longer than this are kept.
@@ -114,6 +115,9 @@ impl Cache {
     }
 
     fn set_info(&mut self, name: &str, info: &Info) {
+        if info.bug.is_some() {
+            return; // another version may not have it
+        }
         self.part("sessions").insert(name.into(), info.write().into());
         self.changed = true;
     }
@@ -126,6 +130,8 @@ pub struct Info {
     pub folder: Option<String>,
     /// What reading it said. None when nobody has read it.
     pub seen: Option<Seen>,
+    /// The bug in ct that kept it from being read.
+    pub bug: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,7 +159,7 @@ impl Info {
             turns: n("turns").unwrap_or(0),
             unreadable: text("unreadable"),
         });
-        Some(Info { stamp: text("stamp")?, folder: text("folder"), seen })
+        Some(Info { stamp: text("stamp")?, folder: text("folder"), seen, bug: None })
     }
 
     fn write(&self) -> Map {
@@ -212,12 +218,17 @@ fn read(name: &str) -> Seen {
             turns: trace::turns(&s.msgs),
             unreadable: None,
         },
-        Err(why) => Seen { messages: Some(0), unreadable: Some(format!("couldn't read it: {why}")), ..Seen::default() },
+        Err(why) => unreadable(&why),
     }
+}
+
+fn unreadable(why: &str) -> Seen {
+    Seen { messages: Some(0), unreadable: Some(format!("couldn't read it: {why}")), ..Seen::default() }
 }
 
 /// The same as from the whole session, for a large file with a row on each line.
 fn by_rows(name: &str) -> Option<Seen> {
+    trip("rows", name);
     let mut rows = Slim::new(ENDS);
     let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(name).ok()?);
     let mut line = vec![];
@@ -227,7 +238,10 @@ fn by_rows(name: &str) -> Option<Seen> {
         }
         line.clear();
     }
-    let (s, long) = rows.finish(&prep::random_id())?;
+    let (s, long) = match rows.finish(&prep::random_id()) {
+        Ok(found) => found?,
+        Err(why) => return Some(unreadable(&why.to_string())),
+    };
     Some(Seen {
         first: first_line(trace::first_said(&s.msgs)),
         messages: Some(s.msgs.len()),
@@ -253,11 +267,22 @@ pub fn info(name: &str, open: bool, cache: &Cache) -> Info {
     let known = cache.info(name).filter(|i| i.stamp == stamp && !stamp.is_empty());
     match known {
         Some(i) if i.seen.is_some() || !open => i,
-        known => Info {
-            folder: known.map_or_else(|| session_folder(name), |i| i.folder),
-            stamp,
-            seen: open.then(|| read(name)),
-        },
+        known => {
+            let mut bug = None;
+            let folder = known.map_or_else(|| safely(|| session_folder(name)), |i| Ok(i.folder));
+            let folder = folder.unwrap_or_else(|why| {
+                bug = Some(why);
+                None
+            });
+            let seen = open.then(|| {
+                safely(|| read(name)).unwrap_or_else(|why| {
+                    let seen = unreadable(&why);
+                    bug = Some(why);
+                    seen
+                })
+            });
+            Info { stamp, folder, seen, bug }
+        }
     }
 }
 
@@ -282,17 +307,25 @@ impl Row {
     #[must_use]
     pub fn json(&self) -> Map {
         let seen = self.info.seen.as_ref();
-        dict! {
+        let mut d = dict! {
             "n" => self.n, "harness" => self.harness, "path" => self.path.as_str(), "bytes" => self.bytes as usize,
             "folder" => self.info.folder.clone(), "first" => self.first(), "messages" => seen.and_then(|s| s.messages),
             "cleaned_bytes" => seen.and_then(|s| s.cleaned_bytes), "too_big" => self.info.too_big(),
             "images" => seen.map_or(0, |s| s.images), "modified" => self.modified,
+        };
+        if let Some(why) = &self.info.bug {
+            d.insert("unreadable".into(), why.as_str().into());
         }
+        d
     }
 
     pub fn print(&self, env: &Env) {
         let n = self.n.map_or("-".into(), |n| n.to_string());
-        let mark = if self.info.too_big() { "[too big] " } else { "" };
+        let mark = match &self.info.bug {
+            Some(_) => "[unreadable] ",
+            None if self.info.too_big() => "[too big] ",
+            None => "",
+        };
         let folder = plain(&short(env, self.info.folder.as_deref()));
         let (harness, first) = (self.harness, plain(self.first()));
         let age = age(now(), self.modified);
@@ -409,6 +442,7 @@ pub fn sessions(env: &Env, want: &Want, progress: &mut Progress) -> Vec<Row> {
         found.sessions.iter().enumerate().filter(|(_, s)| want.fits(s.harness, s.modified)).collect();
     let most = want.limit.unwrap_or(usize::MAX);
     let mut rows: Vec<Row> = vec![];
+    let mut bugs: BTreeMap<String, String> = BTreeMap::new();
     for some in fit.chunks(256) {
         if rows.len() >= most {
             break;
@@ -416,6 +450,7 @@ pub fn sessions(env: &Env, want: &Want, progress: &mut Progress) -> Vec<Row> {
         let infos = each(some, |(_, s)| info(&s.path, false, &cache));
         for ((n, s), info) in some.iter().zip(infos) {
             let fits = want.fits_folder(env, info.folder.as_deref(), &choice);
+            bugs.extend(info.bug.clone().map(|why| (s.path.clone(), why)));
             if cache.info(&s.path).as_ref() != Some(&info) {
                 cache.set_info(&s.path, &info);
             }
@@ -429,14 +464,21 @@ pub fn sessions(env: &Env, want: &Want, progress: &mut Progress) -> Vec<Row> {
         let new: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].info.seen.is_none()).collect();
         read_all(&mut rows, &cache, progress);
         for i in new {
-            cache.set_info(&rows[i].path, &rows[i].info);
+            let (path, info) = (&rows[i].path, &rows[i].info);
+            cache.set_info(path, info);
+            bugs.extend(info.bug.clone().map(|why| (path.clone(), why)));
         }
     }
+    bugs.iter().for_each(|(path, why)| say_bug(path, why));
     if want.measured {
         measure(&mut rows);
     }
     cache.save(env);
     rows
+}
+
+fn say_bug(path: &str, why: &str) {
+    eprintln!("couldn't read {}: {why}", plain(path));
 }
 
 /// Fill in the sizes of the sessions that are in databases which don't say them at once.
@@ -446,7 +488,8 @@ fn measure(rows: &mut [Row]) {
         let (path, id) = sqlite::split_ref(&r.path);
         let all = sizes.entry(path.to_owned()).or_insert_with(|| {
             let at = Path::new(path);
-            let all = sqlite::Harness::of(at).and_then(|h| h.sessions(at, true).ok()).unwrap_or_default();
+            let all = safely(|| sqlite::Harness::of(at).and_then(|h| h.sessions(at, true).ok()));
+            let all = all.ok().flatten().unwrap_or_default();
             all.into_iter().map(|l| (l.id, l.size)).collect()
         });
         r.bytes = all.get(id).copied().unwrap_or(0);
@@ -624,6 +667,9 @@ fn live(env: &Env, want: &Want, as_json: bool, shown: Vec<Row>) -> Done<u8> {
             let Some((harness, modified, bytes)) = waiting.remove(&name) else { continue };
             let info = info(&name, !want.no_read, &cache);
             cache.set_info(&name, &info);
+            if let Some(why) = &info.bug {
+                say_bug(&name, why);
+            }
             said.insert(name.to_string(), (modified, Instant::now()));
             if !want.fits(harness, modified) || !want.fits_folder(env, info.folder.as_deref(), &choice) {
                 continue;

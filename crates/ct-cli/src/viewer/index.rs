@@ -146,7 +146,10 @@ pub fn build(file: &File, format: Format, from: u64, size: u64, stop: &(impl Fn(
             })
             .collect();
         let mut all = vec![work(0)];
-        all.extend(others.into_iter().filter_map(|o| o.join().ok()));
+        // without one of its parts it would be wrong
+        let part =
+            |o: std::thread::ScopedJoinHandle<'_, _>| o.join().unwrap_or_else(|_| Err(std::io::Error::other("")));
+        all.extend(others.into_iter().map(part));
         all
     });
     let mut out = Index { size, ..Index::default() };

@@ -457,3 +457,53 @@ fn a_list_that_stays() {
     let again = next();
     assert_eq!((again.at("messages").as_i64(), again.at("n").as_i64()), (Some(2), Some(1)), "{}", again.py_str());
 }
+
+/// A bug in ct costs the session it shows in, which is said, and is read again the next time.
+#[cfg(debug_assertions)]
+#[test]
+fn a_bug_costs_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join(".claude/projects/p");
+    std::fs::create_dir_all(&place).unwrap();
+    for name in ["one", "buggy", "two"] {
+        let row = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\",\"cwd\":\"/w/x\",\"message\":{{\"role\":\"user\",\"content\":\"said in {name}\"}}}}\n"
+        );
+        std::fs::write(place.join(format!("{name}.jsonl")), row.repeat(4)).unwrap();
+    }
+    let ct = |bug: &str, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ct"));
+        c.args(args).env_clear().env("HOME", dir.path()).env("COMMONTRACES_GITLEAKS", "off").env("CT_TEST_BUG", bug);
+        let o = c.stdin(Stdio::null()).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        (o.status.code().unwrap(), text(&o.stdout), text(&o.stderr))
+    };
+    let (code, out, err) = ct("read", &["list", "--json", "--all"]);
+    let all = loads(&out).unwrap();
+    let all = all.as_list().unwrap();
+    assert_eq!((code, all.len()), (0, 3), "{err}");
+    for r in all {
+        let bad = r.at("path").as_str().unwrap().contains("buggy");
+        let said = r.at("unreadable").as_str().is_some_and(|w| w.starts_with("ct has a bug at guard.rs:"));
+        assert!(said == bad && r.at("first").as_str().unwrap().is_empty() == bad, "{}", r.py_str());
+        assert_eq!(r.at("messages").as_i64(), Some(if bad { 0 } else { 4 }));
+    }
+    assert!(err.starts_with("couldn't read ") && err.contains("buggy.jsonl: ct has a bug at guard.rs:"), "{err}");
+    assert!(err.lines().count() == 1 && !err.contains("quotes what"), "{err}");
+    let (code, out, _) = ct("read", &["list"]);
+    assert!(code == 0 && out.contains("[unreadable]") && out.contains("said in two"), "{out}");
+    // cleaning it stops, and says why
+    let path = place.join("buggy.jsonl").to_string_lossy().into_owned();
+    let (code, out, err) = ct("read", &["check", &path]);
+    assert!(code == 1 && out.is_empty() && err.contains("ct has a bug at guard.rs:"), "{code} {out} {err}");
+    // nothing was kept of it
+    let (code, out, err) = ct("", &["list"]);
+    assert!(
+        code == 0 && err.is_empty() && out.contains("said in buggy") && !out.contains("[unreadable]"),
+        "{out}{err}"
+    );
+    // one that can't even be found
+    let (code, out, err) = ct("discover", &["list"]);
+    assert!(code == 0 && out.contains("said in two") && !out.contains("said in buggy"), "{out}");
+    assert!(err.contains("left out: ") && err.contains("buggy.jsonl: ct has a bug at guard.rs:"), "{err}");
+}
