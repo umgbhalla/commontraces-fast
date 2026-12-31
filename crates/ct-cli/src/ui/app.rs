@@ -443,7 +443,7 @@ impl App {
     /// How many columns the turns take.
     fn left(&self) -> usize {
         let turns = self.open_page().is_some_and(|p| p.turns.len() > 1 && !p.is_raw());
-        if turns && self.size.0 >= WIDE { (self.size.0 / 4).clamp(28, 44) } else { 0 }
+        if turns && self.size.0 >= WIDE { (self.size.0 * 3 / 10).clamp(33, 52) } else { 0 }
     }
 
     fn draw(&mut self, now: f64) -> Frame {

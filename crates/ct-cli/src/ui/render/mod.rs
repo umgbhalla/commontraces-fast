@@ -82,7 +82,10 @@ pub fn turn_line(turn: &Turn, number: usize, look: &Look) -> Line {
     end.add(Style::DIM, &time);
     let mut t = Text::of(Style::DIM, &format!("{number:>3} "));
     let room = look.width.saturating_sub(4 + end.width() + 1);
-    let asked = if turn.asked.is_empty() { (Style::DIM, "(nobody asked)") } else { (Style::PLAIN, &*turn.asked) };
+    // what was pasted says more than that it was
+    let pasted = turn.asked.strip_prefix("<pasted_content").and_then(|t| t.split_once('>')).map(|t| t.1.trim_start());
+    let asked = pasted.filter(|t| !t.is_empty()).unwrap_or(&turn.asked);
+    let asked = if asked.is_empty() { (Style::DIM, "(nobody asked)") } else { (Style::PLAIN, asked) };
     t.add_cell(asked.0, asked.1, room).add(Style::PLAIN, " ").append(&end);
     t.cut(look.width).into()
 }

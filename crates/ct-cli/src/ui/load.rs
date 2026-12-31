@@ -62,6 +62,14 @@ pub fn lister(homes: &Homes, to: &Sender<Msg>) -> Vec<Sender<bool>> {
 fn list(harness: Harness, homes: &Homes, to: &Sender<Msg>, told: &Receiver<bool>) {
     let mut before: Vec<SessionInfo> = vec![];
     let (mut shown, mut first) = (true, true);
+    // what was there the last time is shown while the files are looked at
+    if harness == Harness::Claude
+        && let Ok(known) = safely(|| ct_trace::claude::list_quick(homes))
+        && !known.sessions.is_empty()
+    {
+        before.clone_from(&known.sessions);
+        let _ = to.send(Msg::Listed(harness, known, false));
+    }
     loop {
         if shown {
             let began = Instant::now();

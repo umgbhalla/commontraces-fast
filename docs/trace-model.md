@@ -1,22 +1,22 @@
 # Where traces live, and how ct reads them
 
-Structure only. Names with a number in them (state_5.sqlite) change between versions: take the highest number, and check the columns before using them.
+As seen on 2026-12-31. Structure only. Names with a number in them (state_5.sqlite) change between versions: take the highest number, and check the columns before using them.
 
 ## Codex, ~/.codex
 
 | What | Where | Use it for |
 |---|---|---|
-| Thread list | state_5.sqlite, table threads | id, title, name, cwd, model, effort, tokens_used, git branch, archived, created and updated, thread_source (user, subagent), first_user_message |
+| Thread list | state_5.sqlite, table threads | id, title, name, cwd, model, effort, tokens_used, git branch, archived, created and updated, thread_source (user, subagent and a few others, or null), first_user_message |
 | Who started whom | state_5.sqlite, thread_spawn_edges | parent_thread_id, child_thread_id |
 | Turns | thread_history_1.sqlite, thread_turns | status (completed, failed, interrupted, inProgress), start, end, duration, first and last item, byte offset in the rollout |
-| Items, ready to draw | thread_history_1.sqlite, thread_items | item_json by item_type, indexed on (thread_id, rollout_ordinal). The last 100 of a very long thread: 4.2 ms |
-| Raw log | sessions/Y/M/D/rollout-*.jsonl and .jsonl.zst, archived_sessions/ | the source. Needed where there are no items, for token counts, world state and compaction, and to follow a live thread before the database has it |
+| Items, ready to draw | thread_history_1.sqlite, thread_items | item_json by item_type, indexed on (thread_id, rollout_ordinal). The last 100 of a very long thread take a few ms |
+| Raw log | sessions/Y/M/D/rollout-*.jsonl and .jsonl.zst, archived_sessions/ | the source. Needed where there are no items (many threads have none), for token counts, world state and compaction, and to follow a live thread before the database has it |
 | The rest | session_index.jsonl (names), history.jsonl (prompts typed), goals_1.sqlite, memories_1.sqlite, generated_images/ | names, goals, pictures |
 
-- **Most rollouts are only there as .jsonl.zst**, while threads.rollout_path still says .jsonl. ct reads none of them today.
-- Unpacking: some ms for most files, and under a second for hundreds of MB.
+- **Most rollouts are only there as .jsonl.zst**, while threads.rollout_path still says .jsonl.
+- Unpacking takes some ms for most files, and under a second for hundreds of MB.
 - Item types, most first: reasoning, commandExecution (command, cwd, aggregatedOutput, exitCode, durationMs), agentMessage, subAgentActivity (agentThreadId), imageView, collabAgentToolCall (prompt, model, receiverThreadIds), fileChange (changes), mcpToolCall (server, tool, arguments, result, error, durationMs), userMessage, webSearch, functionCallOutput, sleep, contextCompaction, imageGeneration, enteredReviewMode and exitedReviewMode, dynamicToolCall.
-- In the raw log the same items are event_msg/item_completed. view.rs skips every event_msg, so exit codes, durations, diffs and subagents are lost.
+- In the raw log the same items are event_msg/item_completed. The old viewer skips every event_msg, and with it exit codes, durations, diffs and subagents.
 
 ## Claude Code, ~/.claude (no database of sessions: files only)
 
@@ -32,9 +32,9 @@ Structure only. Names with a number in them (state_5.sqlite) change between vers
 | Earlier versions of edited files | file-history/, named by rows file-history-snapshot and file-history-delta |
 | Prompts typed | history.jsonl |
 
-Measured while the reader was written, 2026-12-31:
+Found while the reader was written:
 
-- **Sizes.** The logs are far larger than some hundred MB: many GB together, and one session can be near a GB. So a list can't read them whole. It doesn't have to: the harness repeats the names (custom-title, agent-name, ai-title) and cost-state over and over, and in every file the last of them is within the last tens of KB.
+- **Sizes.** The logs together can be many GB, and one session near a GB. So a list can't read them whole. It doesn't have to: the harness repeats the names (custom-title, agent-name, ai-title) and cost-state over and over, and the last of them is within the last tens of KB.
 - **Forks.** Some sessions begin with the same rows, copied with the same uuids. Hardly any is wholly inside another. The copied rows can keep the sessionId of the session they came from, so sessionId in a row isn't always the file's.
 - **Rows twice.** Rows can be written a second time in one file with the same uuid and timestamp, some with another parentUuid. They are shown once.
 - **Branches.** Nearly all rows with a sibling are results of calls made at the same time. Few branches are prompts that were taken back.
