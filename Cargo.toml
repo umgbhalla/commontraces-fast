@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ct-core", "crates/ct-gitleaks", "crates/ct-cli", "conformance"]
+members = ["crates/ct-core", "crates/ct-gitleaks", "crates/ct-cli", "crates/ct-sys", "conformance"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ publish = false
 ct-core = { path = "crates/ct-core" }
 ct-gitleaks = { path = "crates/ct-gitleaks" }
 ct-cli = { path = "crates/ct-cli" }
+ct-sys = { path = "crates/ct-sys" }
 aho-corasick = "1"
 alacritty_terminal = "0.26"
 base64 = "0.22"
@@ -23,12 +24,14 @@ flate2 = { version = "1", default-features = false, features = ["zlib"] }
 glob = "0.3"
 indexmap = "2"
 jiff = "0.2"
+libc = "0.2"
 memchr = "2"
+notify = "9"
 regex = "1"
 regex-automata = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix-openpty = "0.2"
-rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
+rustix = { version = "1", features = ["event", "process", "fs", "system", "termios", "thread"] }
 sha2 = "0.10"
 signal-hook = "0.3"
 tar = "0.4"

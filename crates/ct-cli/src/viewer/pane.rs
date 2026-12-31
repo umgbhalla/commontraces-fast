@@ -10,10 +10,18 @@ use ct_core::view::{Event, Kind, main_argument};
 
 use super::session::{Row, Trouble, by_harness};
 use super::text::{Style, Text, lines};
-use super::work::{Answer, Ask};
+use super::work::{Answer, Ask, Far, Thing};
 
-/// One thing that is shown: a row, and which of its events. It stays the same when more is loaded.
-type Thing = (u64, usize);
+/// What is known of a call's result when it isn't among the rows that are loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outcome {
+    #[default]
+    Nothing,
+    /// Not all of the session has been looked through.
+    Pairing,
+    NotYet,
+    Elsewhere,
+}
 
 /// How an event is shown now. When this is the same, so are its lines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +33,7 @@ struct Look {
     open: bool,
     /// The result that is shown with this call.
     result: Option<Thing>,
+    far: Outcome,
 }
 
 struct Line {
@@ -75,6 +84,21 @@ pub struct Pane {
     /// Stay at the end.
     stick: bool,
     picked: Option<Thing>,
+    /// Results that aren't loaded, by their calls, and the calls that were asked about.
+    found: HashMap<Thing, Far>,
+    asked: HashSet<Thing>,
+    /// Where every row starts, once that is known.
+    starts: Vec<u64>,
+    /// How many things were added below since the end was last on the screen.
+    new: usize,
+    pub gone: bool,
+    /// The file is another now, and what is shown is being read again.
+    renewing: bool,
+    /// Looking for what the person said, and the keys for more of that pressed since.
+    seeking: bool,
+    seek_next: VecDeque<bool>,
+    /// Said at the bottom until the next key.
+    pub said: Option<String>,
     pub asks: Vec<Ask>,
 }
 
@@ -159,8 +183,7 @@ impl Pane {
             self.top = self.offsets[i] + line.min(self.entries[i].lines.len().saturating_sub(1));
         }
         self.top = if self.stick { self.lowest_top() } else { self.top.min(self.lowest_top()) };
-        if self.picked_at().is_none() {
-            self.picked = None;
+        if !self.picked_in_sight() {
             self.pick_on_screen(self.stick);
         }
     }
@@ -177,6 +200,12 @@ impl Pane {
                 let mut look = Look { open: self.open.contains(&(e.row.start, n)), ..Look::default() };
                 match ev.kind {
                     Kind::Call if !ev.call.is_empty() => {
+                        look.far = match self.found.get(&(e.row.start, n)) {
+                            None => Outcome::Pairing,
+                            Some(Far::NotYet) => Outcome::NotYet,
+                            Some(Far::Here(_)) => Outcome::Elsewhere,
+                            Some(Far::Unknown) => Outcome::Nothing,
+                        };
                         calls.insert(&ev.call, (i, n));
                     }
                     Kind::Result => {
@@ -184,7 +213,7 @@ impl Pane {
                             look.hidden = true;
                             let call = if ci == i { &mut looks } else { &mut out[ci] };
                             let call: &mut Look = &mut call[cn];
-                            call.result = Some((e.row.start, n));
+                            (call.result, call.far) = (Some((e.row.start, n)), Outcome::Nothing);
                         }
                     }
                     Kind::User | Kind::Assistant if !by_harness(ev) => {
@@ -223,7 +252,13 @@ impl Pane {
             match e.kind {
                 _ if look.hidden => {}
                 Kind::User | Kind::Assistant if !by_harness(e) => d.message(e, look, &self.agent, known),
-                Kind::Call => d.call(e, look, look.result.and_then(|r| self.event(r))),
+                Kind::Call => {
+                    let far = match self.found.get(&(row.start, n)) {
+                        Some(Far::Here(e)) if look.far == Outcome::Elsewhere => Some(&**e),
+                        _ => None,
+                    };
+                    d.call(e, look, look.result.and_then(|r| self.event(r)).or(far));
+                }
                 Kind::Result => d.folded("result", e, look, if e.failed { Style::BAD } else { Style::DIM }),
                 Kind::Thinking => d.folded("thinking", e, look, Style::DIM),
                 Kind::Summary => d.folded("summary of what came before", e, look, Style::DIM),
@@ -247,6 +282,15 @@ impl Pane {
         }
         let entry = |row| Entry { row, looks: vec![], lines: vec![], most: super::session::FIRST };
         let mut anchor = self.anchor();
+        let was_mine = matches!(answer, Answer::Mine(Some(_)));
+        let is_whole = matches!(answer, Answer::Fresh { .. } | Answer::Again { .. } | Answer::Mine(Some(_)));
+        if is_whole {
+            (self.renewing, self.waiting_before, self.waiting_after, self.trouble) = (false, false, false, None);
+        }
+        let of_rows = matches!(answer, Answer::Before(_) | Answer::After(_) | Answer::Row(_) | Answer::Loose(_));
+        if of_rows && (self.renewing || self.loading) {
+            return; // of the file as it was
+        }
         match answer {
             Answer::Failed(why) => {
                 (self.trouble, self.loading) = (Some(why), false);
@@ -257,6 +301,64 @@ impl Pane {
                 (self.start, self.end, self.size) = (window.start, window.end, size.max(window.end));
                 (self.loading, self.waiting_before, self.waiting_after) = (false, false, false);
                 (self.stick, self.top, self.picked, anchor) = (at_end, 0, None, None);
+            }
+            Answer::Again { window, size } => {
+                self.entries = window.rows.into_iter().map(entry).collect();
+                (self.start, self.end, self.size, self.stick) = (window.start, window.end, size, false);
+            }
+            Answer::Mine(None) => {
+                self.seeking = false;
+                self.seek_next.clear();
+                self.said = Some("You said nothing further that way.".into());
+                return;
+            }
+            Answer::Mine(Some(w)) => {
+                self.entries = w.rows.into_iter().map(entry).collect();
+                (self.start, self.end, self.size) = (w.start, w.end, self.size.max(w.end));
+                (self.stick, self.top, anchor) = (false, 0, None);
+                let row = self.entries.front().map(|e| &e.row);
+                self.picked = row.and_then(|r| Some((r.start, r.events.iter().position(is_mine)?)));
+            }
+            Answer::Grown { size, starts, things } => {
+                self.size = size;
+                if !self.starts.is_empty() {
+                    self.starts.extend(starts);
+                }
+                self.new += things;
+                // a result may have come
+                let found = &self.found;
+                self.asked.retain(|t| !matches!(found.get(t), Some(Far::NotYet)));
+                return self.ask();
+            }
+            Answer::Loose(row) => {
+                if row.start != self.end || self.end < self.size {
+                    return;
+                }
+                self.drop_loose();
+                self.entries.push_back(entry(row));
+            }
+            Answer::Indexed(starts) => {
+                self.starts = starts;
+                return;
+            }
+            Answer::Results(all) => self.found.extend(all),
+            Answer::Gone(gone) => {
+                self.gone = gone;
+                return;
+            }
+            Answer::Other { size } => {
+                self.found.clear();
+                self.asked.clear();
+                self.starts.clear();
+                (self.size, self.new, self.gone, self.renewing) = (size, 0, false, true);
+                (self.waiting_before, self.waiting_after, self.seeking) = (false, false, false);
+                self.seek_next.clear();
+                let turn = self.turn;
+                self.asks.push(match anchor.filter(|_| !self.stick) {
+                    Some((at, _)) => Ask::Again { turn, at },
+                    None => Ask::Tail { turn },
+                });
+                return;
             }
             Answer::Before(w) => {
                 self.waiting_before = false;
@@ -273,6 +375,7 @@ impl Pane {
                 if w.start != self.end {
                     return;
                 }
+                self.drop_loose();
                 self.end = w.end;
                 self.entries.extend(w.rows.into_iter().map(entry));
             }
@@ -292,11 +395,48 @@ impl Pane {
         self.trim();
         self.lay_out(anchor);
         self.ask();
+        if was_mine {
+            self.seeking = false;
+            while !self.seeking
+                && let Some(down) = self.seek_next.pop_front()
+            {
+                self.mine(down);
+            }
+        }
+    }
+
+    /// A last row without a line end is only shown until there is more.
+    fn drop_loose(&mut self) {
+        if self.entries.back().is_some_and(|e| e.row.trouble == Some(Trouble::Unterminated)) {
+            self.entries.pop_back();
+        }
+    }
+
+    /// Ask for the results of the calls on the screen and near it that aren't known.
+    fn ask_results(&mut self) {
+        let (from, to) = (self.top.saturating_sub(self.area.height), self.top + 2 * self.area.height);
+        let first = self.things.partition_point(|t| t.1.end <= from);
+        let mut calls = vec![];
+        for (thing, _) in self.things[first..].iter().take_while(|t| t.1.start < to) {
+            let Ok(i) = self.entries.binary_search_by_key(&thing.0, |e| e.row.start) else { continue };
+            let e = &self.entries[i];
+            let open = e.looks.get(thing.1).is_some_and(|l| matches!(l.far, Outcome::Pairing | Outcome::NotYet));
+            if open && !self.asked.contains(thing) {
+                calls.extend(e.row.events.get(thing.1).map(|e| (*thing, e.call.clone())));
+            }
+        }
+        if !calls.is_empty() {
+            self.asked.extend(calls.iter().map(|c| c.0));
+            self.asks.push(Ask::Results { turn: self.turn, calls });
+        }
     }
 
     /// Ask for what is next to the screen, and is neither loaded nor asked for.
     fn ask(&mut self) {
-        if self.loading || self.name.is_none() || self.trouble.is_some() {
+        if self.stick {
+            self.new = 0;
+        }
+        if self.loading || self.renewing || self.name.is_none() || self.trouble.is_some() {
             return;
         }
         let (turn, near) = (self.turn, 2 * self.area.height);
@@ -308,6 +448,7 @@ impl Pane {
             self.waiting_after = true;
             self.asks.push(Ask::After { turn, at: self.end });
         }
+        self.ask_results();
     }
 
     /// Let go of what is far from the screen.
@@ -348,6 +489,11 @@ impl Pane {
         self.things.binary_search_by_key(&picked, |t| t.0).ok()
     }
 
+    fn picked_in_sight(&self) -> bool {
+        let bottom = self.top + self.area.height;
+        self.picked_at().is_some_and(|i| self.things[i].1.start < bottom && self.things[i].1.end > self.top)
+    }
+
     /// Pick the first thing that starts on the screen, or the last.
     fn pick_on_screen(&mut self, last: bool) {
         let bottom = self.top + self.area.height;
@@ -359,11 +505,9 @@ impl Pane {
     /// Scroll by lines, and keep something picked that is on the screen.
     pub fn scroll(&mut self, by: isize) {
         let to = self.top.saturating_add_signed(by).min(self.lowest_top());
-        self.stick = to == self.lowest_top() && self.end >= self.size;
+        self.stick = to == self.lowest_top() && (self.end >= self.size || (self.stick && by >= 0));
         self.top = to;
-        let bottom = self.top + self.area.height;
-        let on = self.picked_at().is_some_and(|i| self.things[i].1.start < bottom && self.things[i].1.end > self.top);
-        if !on {
+        if !self.picked_in_sight() {
             self.pick_on_screen(by < 0);
         }
         self.ask();
@@ -419,6 +563,63 @@ impl Pane {
             self.asks.push(if last { Ask::Tail { turn } } else { Ask::Head { turn } });
         }
         self.ask();
+    }
+
+    /// Go to the end and stay there, or hold still if that is so.
+    pub fn follow(&mut self) {
+        if self.stick {
+            self.stick = false;
+        } else {
+            self.end(true);
+        }
+    }
+
+    /// To the next thing the person said, or the one before.
+    pub fn mine(&mut self, down: bool) {
+        if self.name.is_none() || self.loading || self.renewing {
+            return;
+        }
+        if self.seeking {
+            self.seek_next.push_back(down);
+            return;
+        }
+        let at = self.picked_at().unwrap_or(0);
+        let said = |t: &&(Thing, Range<usize>)| self.event(t.0).is_some_and(is_mine);
+        let next = if down {
+            self.things.iter().skip(at + 1).find(said)
+        } else {
+            self.things[..at.min(self.things.len())].iter().rfind(said)
+        };
+        let turn = self.turn;
+        if let Some((thing, lines)) = next.cloned() {
+            (self.picked, self.stick) = (Some(thing), false);
+            self.top = lines.start.min(self.lowest_top());
+            self.scroll(0);
+        } else if down && self.end < self.size {
+            self.seeking = true;
+            self.asks.push(Ask::Mine { turn, at: self.end, down });
+        } else if !down && self.start > 0 {
+            self.seeking = true;
+            self.asks.push(Ask::Mine { turn, at: self.start, down });
+        } else {
+            self.said = Some("You said nothing further that way.".into());
+        }
+    }
+
+    /// How many rows there are, once that is known.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    #[must_use]
+    pub fn new_below(&self) -> usize {
+        self.new
+    }
+
+    #[must_use]
+    pub fn follows(&self) -> bool {
+        self.stick
     }
 
     /// Pick what is on a row of the screen.
@@ -493,7 +694,7 @@ impl Pane {
         match &self.trouble {
             Some(why) => Some(why),
             None if self.name.is_none() => Some("No session is open."),
-            None if self.loading => Some("reading"),
+            None if self.loading || (self.renewing && self.entries.is_empty()) => Some("reading"),
             None if self.total() > 0 => None,
             None if self.start > 0 || self.end < self.size => Some("reading"),
             None => Some("Nothing has been said in this session yet."),
@@ -515,8 +716,16 @@ impl Pane {
         }
         let i = self.offsets.partition_point(|o| *o < bottom).saturating_sub(1);
         let at = self.entries.get(i).map_or(self.end, |e| e.row.start);
+        if !self.starts.is_empty() {
+            let row = self.starts.partition_point(|s| *s < at) as u64;
+            return Some((row * 100 / self.starts.len() as u64).min(99));
+        }
         Some((at.saturating_mul(100) / self.size).min(99))
     }
+}
+
+fn is_mine(e: &Event) -> bool {
+    e.kind == Kind::User && !by_harness(e)
 }
 
 fn row_len(row: &Row) -> usize {
@@ -697,6 +906,11 @@ impl Draw {
                 how.add(Style::DIM, " ").add(Style::DIM, &took(b - a));
             }
         }
+        match look.far {
+            Outcome::Pairing => drop(how.add(Style::DIM, "pairing")),
+            Outcome::NotYet => drop(how.add(Style::DIM, "no result yet")),
+            _ => {}
+        }
         let input = Raw::of(e.text.as_bytes()).filter(|v| v.is_dict());
         let edit = input.and_then(|v| {
             let [old, new] = v.pick(["old_string", "new_string"]);
@@ -808,14 +1022,19 @@ mod tests {
             (n >> 33) as usize % most
         };
         let (mut f, mut want) = (tempfile::NamedTempFile::new().unwrap(), vec![]);
-        for m in 0..3000 {
+        let mut later = VecDeque::new();
+        for m in 0..3400 {
             let lines: Vec<String> = (0..1 + next(7)).map(|l| format!("m{m}.{l}")).collect();
             let text = lines.join("\\n");
-            writeln!(
-                f,
-                "{{\"type\":\"user\",\"uuid\":\"u\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}"
-            )
-            .unwrap();
+            let row = format!(
+                "{{\"type\":\"user\",\"uuid\":\"u\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"
+            );
+            // the last ones are added while it is read
+            if m < 3000 {
+                f.write_all(row.as_bytes()).unwrap();
+            } else {
+                later.push_back(row);
+            }
             want.extend(lines);
         }
         let place: HashMap<&str, usize> = want.iter().enumerate().map(|(i, l)| (l.as_str(), i)).collect();
@@ -824,6 +1043,18 @@ mod tests {
         pane.open(&f.path().to_str().unwrap().into(), "claude");
         let (mut most, mut seen) = (0, HashSet::new());
         for step in 0..9000 {
+            if step % 20 == 7
+                && let Some(row) = later.pop_front()
+            {
+                // in two writes, looked at in between
+                let (a, b) = row.as_bytes().split_at(next(row.len()));
+                for part in [a, b] {
+                    f.write_all(part).unwrap();
+                    if let Some((turn, answer)) = reader.look() {
+                        pane.answer(turn, answer);
+                    }
+                }
+            }
             while !pane.asks.is_empty() && (step < 5 || next(3) > 0) {
                 for a in std::mem::take(&mut pane.asks) {
                     if let Some((turn, answer)) = reader.answer(a) {
@@ -860,6 +1091,21 @@ mod tests {
                 _ => pane.step(true),
             }
         }
+        // at the end, what is added is shown
+        pane.end(true);
+        f.write_all(later.drain(..).collect::<String>().as_bytes()).unwrap();
+        for _ in 0..200 {
+            if let Some((turn, answer)) = reader.look() {
+                pane.answer(turn, answer);
+            }
+            for a in std::mem::take(&mut pane.asks) {
+                if let Some((turn, answer)) = reader.answer(a) {
+                    pane.answer(turn, answer);
+                }
+            }
+        }
+        let last = pane.rows().filter_map(|(_, b)| b).filter(|b| !b.is_empty()).last().unwrap();
+        assert_eq!(*last, **want.last().unwrap());
         assert!(most < 1200, "{most} rows are held");
         assert!(seen.len() > want.len() / 4, "{} of {}", seen.len(), want.len());
     }

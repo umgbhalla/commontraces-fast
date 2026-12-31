@@ -8,6 +8,8 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ct_sys::{how_it_matters, matters};
+
 use super::catalog::{Catalog, Database, Dir, Row, Stamp};
 use super::session::{Label, Title};
 use crate::sources::{Look, SMALLEST, Source};
@@ -79,7 +81,14 @@ pub fn each<T: Sync, R: Send>(all: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
         }
     };
     let mut parts = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..THREADS).map(|_| scope.spawn(work)).collect();
+        let how = how_it_matters();
+        let others = (1..THREADS).map(|_| {
+            scope.spawn(move || {
+                how.into_iter().for_each(matters);
+                work()
+            })
+        });
+        let others: Vec<_> = others.collect();
         let mut parts = work();
         for o in others {
             match o.join() {
@@ -157,6 +166,25 @@ impl Tree {
         }
     }
 
+    /// Of files that something happened to, the ones that are sessions, and whether any may be a new one or a
+    /// database.
+    #[must_use]
+    pub fn touched(&self, paths: &[String]) -> (Vec<Arc<str>>, bool) {
+        let (mut files, mut others) = (Vec::new(), false);
+        let sources = 0..u8::try_from(self.sources.len()).unwrap_or(u8::MAX);
+        for p in paths {
+            if let Some(r) = self.rows.get(&**p).filter(|r| !r.in_database) {
+                files.push(Arc::clone(&r.name));
+                continue;
+            }
+            let folder = p.rsplit_once('/').map(|(dir, _)| Arc::<str>::from(dir));
+            others = others
+                || self.databases.contains_key(p.strip_suffix("-wal").unwrap_or(p))
+                || folder.is_some_and(|f| sources.clone().any(|s| self.dirs.contains_key(&(s, Arc::clone(&f)))));
+        }
+        (files, others)
+    }
+
     /// The files there are, newest first, leaving out the first so many.
     #[must_use]
     pub fn files(&self, after: usize) -> Vec<Arc<str>> {
@@ -230,9 +258,11 @@ impl Tree {
         let queue = (Mutex::new((places.len(), places)), Condvar::new());
         std::thread::scope(|scope| {
             let (to, from) = channel();
+            let how = how_it_matters();
             for _ in 0..THREADS {
                 let (to, queue, known, sources) = (to.clone(), &queue, &known, &sources);
                 scope.spawn(move || {
+                    how.into_iter().for_each(matters);
                     let lock = || queue.0.lock().unwrap_or_else(PoisonError::into_inner);
                     loop {
                         let mut q = lock();

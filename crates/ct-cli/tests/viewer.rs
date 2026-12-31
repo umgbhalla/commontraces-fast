@@ -404,10 +404,157 @@ fn a_second_start_shows_what_is_there_now() {
     put(home.path(), &name(4), &task(4, "changed"), 1);
     put(home.path(), &name(99), &task(99, "new"), 30);
     let mut v = Viewer::start(home.path(), 160, 40);
-    let s = v.has(" 30 sessions");
+    let s = v.has(" 30 sessions   live"); // before that the count is of last time, and it says so
     assert!(!s.contains("task number 3 ") && s.contains("task number 5 "), "{s}");
     let s = v.until("titles", |s| s.contains("changed number 4") && s.contains("new number 99"));
     assert!(s.find("changed number 4") < s.find("new number 99") && s.find("new number 99") < s.find("task number 0"));
     v.keys("q");
+    v.ends();
+}
+
+fn append(home: &Path, name: &str, text: &str) {
+    let path = home.join(".claude/projects/p").join(name);
+    File::options().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+}
+
+/// The list shows what happens to the sessions while it is on the screen.
+#[test]
+fn the_list_is_live() {
+    let home = tempfile::tempdir().unwrap();
+    let task = |n: u64, what: &str| user(&format!("{what} number {n}{}", " and more".repeat(20)), "/w/x");
+    for n in 0..60 {
+        put(home.path(), &format!("s{n}.jsonl"), &task(n, "task"), n * 60 + 120);
+    }
+    let dir = home.path().join(".claude/projects/p");
+    let mut v = Viewer::start(home.path(), 160, 40);
+    v.until("all", |s| s.starts_with(" 60 sessions   live") && s.contains("task number 0 "));
+    // the picked one stays picked while others go past it
+    v.keys("j");
+    v.has("task number 1 and more and more and more");
+    let place = |s: &str, what: &str| s.lines().position(|l| l[..l.len().min(90)].contains(what));
+    // one that isn't on the screen, by a writer that keeps it open
+    let mut held = File::options().append(true).open(dir.join("s50.jsonl")).unwrap();
+    held.write_all(assistant("{\"type\":\"text\",\"text\":\"on it\"}").as_bytes()).unwrap();
+    v.until("50 is first", |s| place(s, "task number 50") == Some(2) && place(s, "task number 1 ") == Some(4));
+    put(home.path(), "new.jsonl", &task(7, "fresh"), 0);
+    v.until("a new one", |s| s.starts_with(" 61 sessions") && s.contains("fresh number 7"));
+    std::fs::create_dir_all(home.path().join(".codex/sessions/2026/12/31")).unwrap();
+    let codex = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"i\",\"cwd\":\"/w/codex\"}}\n".to_owned()
+        + "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"an agent that was not here before\"}]}}\n";
+    std::fs::write(home.path().join(".codex/sessions/2026/12/31/rollout-1.jsonl"), codex).unwrap();
+    v.until("a new agent", |s| s.starts_with(" 62 sessions") && s.contains("an agent that was not"));
+    // rewritten in the same size, replaced, cut, removed
+    put(home.path(), "s10.jsonl", &task(10, "tusk"), 0);
+    v.has("tusk number 10");
+    put(home.path(), "x.tmp", &task(11, "moved"), 0);
+    std::fs::rename(dir.join("x.tmp"), dir.join("s11.jsonl")).unwrap();
+    v.until("a replaced one", |s| s.contains("moved number 11") && !s.contains("task number 11 "));
+    File::options().write(true).open(dir.join("s12.jsonl")).unwrap().set_len(0).unwrap();
+    v.until("a cut one", |s| s.starts_with(" 61 sessions") && !s.contains("task number 12 "));
+    std::fs::remove_file(dir.join("s13.jsonl")).unwrap();
+    let s = v.until("a removed one", |s| s.starts_with(" 60 sessions") && !s.contains("task number 13 "));
+    assert!(s.lines().any(|l| l.contains("task number 1 and more")), "{s}");
+    v.keys("q");
+    v.ends();
+}
+
+/// The reader shows what happens to the open session.
+#[test]
+fn the_reader_is_live() {
+    let home = tempfile::tempdir().unwrap();
+    let say = |n: usize| assistant(&format!("{{\"type\":\"text\",\"text\":\"line {n}.\"}}"));
+    let first = user(&"what is going on here ".repeat(12), "/w/x");
+    let all = |n: usize| first.clone() + &(0..n).map(say).collect::<String>();
+    put(home.path(), "a.jsonl", &all(300), 0);
+    let path = home.path().join(".claude/projects/p/a.jsonl");
+    let mut v = Viewer::start(home.path(), 120, 30);
+    v.has("line 299.");
+    v.keys("\r");
+    v.until("following", |s| s.contains("following") && s.contains("of 301 rows"));
+    let mut held = File::options().append(true).open(&path).unwrap();
+    held.write_all(say(300).as_bytes()).unwrap();
+    v.has("line 300.");
+    // a line in two writes, cut within a character
+    let odd = assistant("{\"type\":\"text\",\"text\":\"größer.\"}");
+    let cut = odd.find('ö').unwrap() + 1;
+    held.write_all(&odd.as_bytes()[..cut]).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    held.write_all(&odd.as_bytes()[cut..]).unwrap();
+    let s = v.has("größer.");
+    assert!(!s.contains('\u{fffd}') && !s.contains("isn't JSON"), "{s}");
+    // up from the end, nothing moves
+    v.keys("bb");
+    let still = v.until("up", |s| !s.contains("größer.") && !s.contains("following"));
+    append(home.path(), "a.jsonl", &(say(301) + &say(302) + &say(303)));
+    let s = v.has("3 new below");
+    let lines = |s: &str| {
+        s.lines()
+            .filter(|l| l.contains("line ") && !l.contains("q back"))
+            .map(|l| l[l.len() / 2..].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&s), lines(&still));
+    v.keys("G");
+    v.until("the end", |s| s.contains("line 303.") && s.contains("following") && !s.contains("new below"));
+    // an end without a line end is shown when it has been still for a while
+    held.write_all(say(304).trim_end().as_bytes()).unwrap();
+    v.until("an open end", |s| s.contains("line 304.") && s.contains("unterminated"));
+    held.write_all(b"\n").unwrap();
+    v.until("a closed end", |s| s.contains("line 304.") && !s.contains("unterminated"));
+    // cut, replaced, rewritten in the same size, removed and made again
+    held.set_len(all(200).len() as u64).unwrap();
+    v.until("cut", |s| s.contains("line 199.") && !s.contains("line 304."));
+    let new = home.path().join("new");
+    std::fs::write(&new, all(150)).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    v.until("replaced", |s| s.contains("line 149.") && !s.contains("line 199."));
+    std::fs::write(&path, all(150).replace("line 149.", "LINE 149.")).unwrap();
+    v.until("rewritten", |s| s.contains("LINE 149.") && !s.contains("line 149."));
+    std::fs::remove_file(&path).unwrap();
+    v.until("removed", |s| s.contains("its file is gone") && s.contains("LINE 149."));
+    std::fs::write(&path, all(120)).unwrap();
+    v.until("there again", |s| s.contains("line 119.") && !s.contains("LINE 149.") && !s.contains("gone"));
+    append(home.path(), "a.jsonl", &say(500));
+    v.has("line 500.");
+    v.keys("qq");
+    v.ends();
+}
+
+/// A result far from its call, a call without one, and the way from one thing the person said to the next.
+#[test]
+fn far_apart() {
+    let home = tempfile::tempdir().unwrap();
+    let call = |id: &str| {
+        assistant(&format!(
+            "{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"run {id}\"}}}}"
+        ))
+    };
+    let filler: String = (0..3000)
+        .map(|n| assistant(&format!("{{\"type\":\"text\",\"text\":\"filler {n}. {}\"}}", "x".repeat(300))))
+        .collect();
+    let text = user(&"the first thing I said ".repeat(12), "/w/x")
+        + &call("far")
+        + &call("lost")
+        + &filler
+        + &result("far", "at last", true)
+        + &user("the second thing", "/w/x")
+        + &filler
+        + &user("the third thing", "/w/x");
+    put(home.path(), "a.jsonl", &text, 0);
+    let mut v = Viewer::start(home.path(), 120, 30);
+    v.has("the third thing");
+    v.keys("\r[");
+    v.until("the second", |s| s.contains("the second thing") && s.contains("filler 0."));
+    v.keys("[");
+    let s = v.until("the first", |s| s.contains("the first thing I said") && s.contains("no result yet"));
+    let line = |s: &str, what: &str| s.lines().find(|l| l.contains(what)).unwrap().to_owned();
+    assert!(line(&s, "run far").contains("failed") && line(&s, "run lost").contains("no result yet"), "{s}");
+    append(home.path(), "a.jsonl", &result("lost", "found", false));
+    v.until("its result", |s| line(s, "run lost").contains("ok") && s.contains("new below"));
+    v.keys("[");
+    v.has("You said nothing further that way.");
+    v.keys("]]");
+    v.until("the third", |s| s.contains("the third thing"));
+    v.keys("qq");
     v.ends();
 }

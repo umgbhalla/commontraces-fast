@@ -9,7 +9,7 @@ use super::list::{List, agent};
 use super::pane::{Area, Pane};
 use super::term::Frame;
 use super::text::{Style, Text};
-use super::work::{Ask, Msg};
+use super::work::{Answer, Ask, Msg};
 use crate::env::Env;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +50,14 @@ const ABOVE: usize = 2;
 const BELOW: usize = 1;
 const GAP: usize = 2;
 
-const KEYS: [(&str, &str); 14] = [
+const KEYS: [(&str, &str); 16] = [
     ("up down, j k", "move"),
     ("space, b", "a page on, a page back"),
     ("g, G", "to the start, to the end"),
     ("enter", "list: open the session.  reader: open a call, a result, or more of a text"),
     ("backspace", "reader: fold it again"),
+    ("[, ]", "reader: back to what you said before this, on to what you said next"),
+    ("f", "reader: stay at the end as more is said, or stop"),
     ("tab", "to the list, to the reader"),
     ("/", "list: filter by agent, folder and title. every word has to be there"),
     ("esc", "clear the filter, or go back"),
@@ -99,6 +101,12 @@ impl App {
         self.checked
     }
 
+    /// Whether the list is on the screen.
+    #[must_use]
+    pub fn shows_list(&self) -> bool {
+        self.wide() || self.focus == Focus::List
+    }
+
     fn wide(&self) -> bool {
         self.size.0 >= WIDE
     }
@@ -116,8 +124,16 @@ impl App {
         Layout { list: Some(Area { width: left, ..whole }), reader: Some(right) }
     }
 
-    pub fn handle(&mut self, msg: Msg) {
+    /// Take a message in. False when the screen stays as it is.
+    pub fn handle(&mut self, msg: Msg) -> bool {
         match msg {
+            // while following, the rows that were added are asked for, and are what is shown
+            Msg::Read(turn, answer @ Answer::Grown { .. }) => {
+                self.pane.answer(turn, answer);
+                return !self.pane.follows();
+            }
+            Msg::Waiting(waiting) if waiting == self.waiting => return false,
+            Msg::Labels(labels) => return self.list.label(labels),
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
             Msg::Input(Event::Paste(s)) if self.typing => {
                 let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -133,13 +149,16 @@ impl App {
             Msg::NoCatalog => (self.first_run, self.trusted) = (true, true),
             Msg::Newest => self.trusted = true,
             Msg::Changes(changes) => self.list.change(changes),
-            Msg::Checked => (self.checked, self.trusted) = (true, true),
+            Msg::Checked => {
+                (self.checked, self.trusted) = (true, true);
+                self.list.hold();
+            }
             Msg::Waiting(waiting) => self.waiting = waiting,
             Msg::Skipped(skipped) => self.skipped = skipped,
-            Msg::Labels(labels) => self.list.label(labels),
             Msg::Read(turn, answer) => self.pane.answer(turn, answer),
             Msg::Stop => self.ended = true,
         }
+        true
     }
 
     /// Side by side, the reader shows what is picked.
@@ -189,7 +208,7 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) {
         self.list.refresh();
-        self.note = None;
+        (self.note, self.pane.said) = (None, None);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.ended = true;
@@ -244,9 +263,9 @@ impl App {
             KeyCode::Esc => self.list.set_filter(String::new()),
             KeyCode::Char('/') if !reader => self.typing = true,
             KeyCode::Char('/' | 'n' | 'N') if reader => self.not_yet("Searching in a session"),
-            KeyCode::Char('f') => self.not_yet("Following a session"),
+            KeyCode::Char('f') => self.pane.follow(),
             KeyCode::Char('c') => self.not_yet("The cleaned view"),
-            KeyCode::Char('[' | ']') => self.not_yet("Going to the next thing you said"),
+            KeyCode::Char(c @ ('[' | ']')) => self.pane.mine(c == ']'),
             KeyCode::Down | KeyCode::Char('j') if reader => self.pane.step(true),
             KeyCode::Up | KeyCode::Char('k') if reader => self.pane.step(false),
             KeyCode::Down | KeyCode::Char('j') => self.list.step(1),
@@ -319,7 +338,11 @@ impl App {
         let mut t = Text::of(Style::PLAIN, " ");
         t.add(Style::BOLD, &format!("{} session{}", commas(all as u64), if all == 1 { "" } else { "s" }));
         match () {
-            () if self.checked && self.waiting.is_empty() => {}
+            () if self.checked && self.waiting.is_empty() => {
+                if self.shows_list() {
+                    t.add(Style::DIM, "   live");
+                }
+            }
             () if self.checked || self.first_run => {
                 t.add(Style::DIM, " so far");
             }
@@ -348,7 +371,7 @@ impl App {
     }
 
     fn footer(&self) -> Text {
-        if let Some(note) = &self.note {
+        if let Some(note) = self.note.as_ref().or(self.pane.said.as_ref()) {
             return Text::of(Style::PLAIN, &format!(" {note}"));
         }
         let keys = match self.focus {
@@ -361,6 +384,16 @@ impl App {
         let reader_shown = self.wide() || self.focus == Focus::Reader;
         if let Some(p) = self.pane.percent().filter(|_| reader_shown && !self.help) {
             t.add(Style::DIM, &format!("   {p}%"));
+            if self.pane.count() > 0 {
+                t.add(Style::DIM, &format!(" of {} rows", commas(self.pane.count() as u64)));
+            }
+            if self.pane.gone {
+                t.add(Style::BAD, "   its file is gone");
+            } else if self.pane.new_below() > 0 {
+                t.add(Style::ACCENT, &format!("   {} new below", commas(self.pane.new_below() as u64)));
+            } else if self.pane.follows() {
+                t.add(Style::DIM, "   following");
+            }
         }
         t
     }

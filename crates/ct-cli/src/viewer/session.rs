@@ -58,21 +58,52 @@ pub struct Session {
     body: Body,
     /// Where its last whole row ends.
     pub size: u64,
-    /// The file as it was when it was opened. None for a database.
+    /// The file as it was when it was last looked at. None for a database.
     pub stamp: Option<Stamp>,
+    name: String,
+    /// The database and its log as they were when it was read.
+    database: Option<(Option<Stamp>, Option<Stamp>)>,
+    /// A hash of the bytes before size: when they change, the file isn't the one that was read.
+    before: u64,
+    /// Whether enough lines were there to know the format for good.
+    settled: bool,
+    /// The end without a line end that has been given: how far it went.
+    loose: u64,
 }
 
+/// What has happened to an open session.
+#[derive(Debug, PartialEq)]
+pub enum News {
+    Nothing,
+    /// There are more rows: where each starts, and how many things they show.
+    Grown {
+        starts: Vec<u64>,
+        things: usize,
+    },
+    /// The end has no line end, and nothing has been written for a while.
+    Loose(Row),
+    /// It isn't the session that was read any more: it was cut, replaced or rewritten.
+    Other,
+    /// There is no such file just now.
+    Gone,
+}
+
+/// How long a file is left alone before its end is shown without a line end.
+const QUIET: i64 = 1_000_000_000;
+/// How many bytes are remembered of what comes before the end.
+const TRACE: u64 = 64;
+
 #[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+pub(super) fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     std::os::unix::fs::FileExt::read_at(file, buf, at)
 }
 #[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+pub(super) fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buf, at)
 }
 
 /// The bytes from start to end, or fewer where the file has become shorter.
-fn read(file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+pub(super) fn read(file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
     let mut out = vec![0; usize::try_from(end.saturating_sub(start)).unwrap_or(0)];
     let mut got = 0;
     while got < out.len() {
@@ -116,6 +147,28 @@ fn line_end(file: &File, at: u64, size: u64) -> std::io::Result<u64> {
     Ok(size)
 }
 
+/// How long ago a time was, in nanoseconds.
+fn since(then: i64) -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_nanos() as i64).saturating_sub(then)
+}
+
+fn trace(file: &File, at: u64) -> std::io::Result<u64> {
+    Ok(super::catalog::hash(&read(file, at.saturating_sub(TRACE), at)?))
+}
+
+/// The format a file's first lines show, and whether there are enough of them to know.
+fn format_of(head: &[u8]) -> (Option<Format>, bool) {
+    const LINES: usize = 50;
+    let found = head.split(|b| *b == b'\n').take(LINES).filter_map(Format::of_line).min();
+    (found, memchr_iter(b'\n', head).nth(LINES).is_some() || head.len() as u64 >= CHUNK)
+}
+
+fn database_state(path: &str) -> (Option<Stamp>, Option<Stamp>) {
+    let of = |p: &str| std::fs::metadata(p).ok().map(|m| Stamp::of(&m));
+    (of(path), of(&format!("{path}-wal")))
+}
+
 fn row(format: Format, role: &str, bytes: &[u8], start: u64, end: u64, most: usize) -> Row {
     let events = format.events(bytes, role, most);
     let json = Raw::of(bytes).is_none_or(|r| r.is_dict() || r.is_list());
@@ -135,19 +188,25 @@ impl Session {
         let words = |e: &dyn std::fmt::Display| format!("It can't be read: {e}");
         if sqlite::is_database(at) {
             let harness = sqlite::Harness::of(at).ok_or("It is a database, and not one ct knows")?;
+            let database = Some(database_state(path));
             let mut rows = Vec::new();
             harness.rows(at, id, |r| rows.push((r.format, r.role, r.data))).map_err(|e| words(&e))?;
-            return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows), stamp: None });
+            return Ok(Session { database, ..Session::new(name, Body::Rows(rows), 0, None) });
         }
         let file = File::open(at).map_err(|e| words(&e))?;
         let stamp = Stamp::of(&file.metadata().map_err(|e| words(&e))?);
-        Self::of_file(file, stamp).map_err(|e| words(&e))
+        Self::of_file(name, file, stamp).map_err(|e| words(&e))
     }
 
-    fn of_file(file: File, stamp: Stamp) -> std::io::Result<Session> {
+    fn new(name: &str, body: Body, size: u64, stamp: Option<Stamp>) -> Session {
+        let size = if let Body::Rows(rows) = &body { rows.len() as u64 } else { size };
+        Session { body, size, stamp, name: name.into(), database: None, before: 0, settled: true, loose: 0 }
+    }
+
+    fn of_file(name: &str, file: File, stamp: Stamp) -> std::io::Result<Session> {
         let len = stamp.size;
         let head = read(&file, 0, len.min(CHUNK))?;
-        let found = head.split(|b| *b == b'\n').take(50).filter_map(Format::of_line).min();
+        let (found, settled) = format_of(&head);
         // One line, or a first line that isn't JSON by itself: maybe all of it is one document.
         let document = match memchr(b'\n', &head) {
             Some(i) => i as u64 + 1 == len || !whole(&head[..i]),
@@ -157,7 +216,7 @@ impl Session {
             let all = read(&file, 0, len)?;
             if let Some((format, places)) = Some(&all).filter(|all| whole(all)).and_then(|a| Format::of_document(a)) {
                 let rows: Vec<_> = places.into_iter().map(|p| (format, String::new(), all[p].to_vec())).collect();
-                return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows), stamp: Some(stamp) });
+                return Ok(Session::new(name, Body::Rows(rows), 0, Some(stamp)));
             }
         }
         // the end of the last whole line
@@ -169,27 +228,218 @@ impl Session {
                 tail.split(|b| *b == b'\n').filter_map(Format::of_line).min().unwrap_or(Format::OpenAi)
             }
         };
-        Ok(Session { body: Body::File { file, format }, size, stamp: Some(stamp) })
+        let before = trace(&file, size)?;
+        Ok(Session { before, settled, ..Session::new(name, Body::File { file, format }, size, Some(stamp)) })
     }
 
     /// The last rows.
     pub fn tail(&self) -> std::io::Result<Window> {
-        let mut w = self.before(self.size)?;
-        if let Body::File { file, format } = &self.body {
-            let len = file.metadata()?.len();
-            if len > self.size && len - self.size <= BIG_CHUNK {
-                // An agent that has ended may leave its last line without a line end. One that is still writing it
-                // hasn't written all of its JSON.
-                let last = read(file, self.size, len)?;
-                if whole(&last) {
-                    let mut r = row(*format, "", &last, self.size, len, FIRST);
-                    r.trouble = Some(Trouble::Unterminated);
-                    w.end = len;
-                    w.rows.push(r);
+        self.before(self.size)
+    }
+
+    /// The rows from at on, if at is still where a row starts.
+    pub fn again(&self, at: u64) -> std::io::Result<Option<Window>> {
+        let starts = match &self.body {
+            Body::Rows(_) => at < self.size,
+            Body::File { file, .. } => at < self.size && (at == 0 || read(file, at - 1, at)? == b"\n"),
+        };
+        if starts { self.after(at).map(Some) } else { Ok(None) }
+    }
+
+    /// The file, for reading all of it elsewhere, and what ties a result to its call in it.
+    #[must_use]
+    pub fn file(&self) -> Option<(File, Format)> {
+        match &self.body {
+            Body::File { file, format } => Some((file.try_clone().ok()?, *format)),
+            Body::Rows(_) => None,
+        }
+    }
+
+    /// The result of a call that starts at from, among rows that start at these places, or in any that a database
+    /// has. The first one is the one.
+    pub fn result(&self, call: &str, from: u64, places: &[u64]) -> std::io::Result<Option<(u64, Event)>> {
+        let is_it = |e: &Event| e.kind == Kind::Result && e.call == call;
+        match &self.body {
+            Body::Rows(rows) => {
+                let find = memchr::memmem::Finder::new(call);
+                for (i, (_, _, data)) in rows.iter().enumerate().skip(usize::try_from(from).unwrap_or(0)) {
+                    if find.find(data).is_some()
+                        && let Some(e) = numbered(rows, i as u64, FIRST).events.into_iter().find(is_it)
+                    {
+                        return Ok(Some((i as u64, e)));
+                    }
+                }
+            }
+            Body::File { file, .. } => {
+                for at in places.iter().filter(|p| **p >= from) {
+                    let start = line_start(file, at + 1)?;
+                    let end = line_end(file, start, self.size)?;
+                    if let Some(e) = self.row(start, end, FIRST)?.events.into_iter().find(is_it) {
+                        return Ok(Some((start, e)));
+                    }
                 }
             }
         }
-        Ok(w)
+        Ok(None)
+    }
+
+    /// The next row the person wrote, from at on or before it: the rows from there on. stop ends the search.
+    pub fn mine(&self, at: u64, down: bool, stop: impl Fn() -> bool) -> std::io::Result<Option<Window>> {
+        let user = memchr::memmem::Finder::new(b"\"user");
+        let hit = |r: &Row| r.events.iter().any(|e| e.kind == Kind::User && !by_harness(e));
+        let mut at = at;
+        while !stop() && if down { at < self.size } else { at > 0 } {
+            let start = match &self.body {
+                Body::Rows(rows) => {
+                    at = if down { at + 1 } else { at - 1 };
+                    let i = if down { at - 1 } else { at };
+                    hit(&numbered(rows, i, 200)).then_some(i)
+                }
+                Body::File { file, format } => {
+                    // whole lines, from a chunk's or one long one's
+                    let (lo, hi) = if down {
+                        let hi = (at + BIG_CHUNK).min(self.size);
+                        (at, if hi == self.size { hi } else { line_start(file, hi)?.max(at) })
+                    } else {
+                        let lo = at.saturating_sub(BIG_CHUNK);
+                        (if lo == 0 { 0 } else { line_end(file, lo, at)? }, at)
+                    };
+                    let (lo, hi) = match (lo < hi, down) {
+                        (true, _) => (lo, hi),
+                        (false, true) => (at, line_end(file, at, self.size)?),
+                        (false, false) => (line_start(file, at)?, at),
+                    };
+                    let b = read(file, lo, hi.min(lo + LONGEST_ROW))?;
+                    at = if down { hi } else { lo };
+                    let is_mine = |l: &&[u8]| user.find(l).is_some() && hit(&row(*format, "", l, 0, 0, 200));
+                    let mut lines = b.split_inclusive(|c| *c == b'\n');
+                    let l = if down { lines.find(is_mine) } else { lines.rfind(is_mine) };
+                    l.map(|l| lo + (l.as_ptr() as usize - b.as_ptr() as usize) as u64)
+                }
+            };
+            if let Some(start) = start {
+                return self.after(start).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look at the file again, and take in what was added to it.
+    pub fn follow(&mut self) -> std::io::Result<News> {
+        if let Some(before) = &self.database {
+            let path = sqlite::split_ref(&self.name).0;
+            let now = database_state(path);
+            if now == *before {
+                return Ok(News::Nothing);
+            }
+            // one that is busy is read the next time
+            let Ok(new) = Session::open(&self.name) else { return Ok(News::Nothing) };
+            let (Body::Rows(old), Body::Rows(rows)) = (&self.body, &new.body) else { return Ok(News::Other) };
+            let news = if rows == old {
+                News::Nothing
+            } else if rows.starts_with(old) {
+                let things = (old.len()..rows.len()).map(|i| shown(&numbered(rows, i as u64, 1))).sum();
+                News::Grown { starts: vec![], things }
+            } else {
+                News::Other
+            };
+            *self = new;
+            return Ok(news);
+        }
+        let at_path = std::fs::metadata(&self.name).ok().map(|m| Stamp::of(&m));
+        let (Some(at_path), Some(seen)) = (at_path, self.stamp) else { return Ok(News::Gone) };
+        let Body::File { file, format } = &self.body else {
+            return Ok(if at_path == seen { News::Nothing } else { News::Other });
+        };
+        let now = Stamp::of(&file.metadata()?);
+        if (at_path.dev, at_path.ino) != (now.dev, now.ino) || now.size < self.size {
+            return Ok(News::Other);
+        }
+        let waits = now.size > self.size && now.size != self.loose;
+        if now == seen && !waits {
+            return Ok(News::Nothing);
+        }
+        if now != seen && now.size <= seen.size {
+            return Ok(News::Other); // written to, and not longer
+        }
+        if trace(file, self.size)? != self.before {
+            return Ok(News::Other);
+        }
+        let (mut starts, mut things, mut at) = (Vec::new(), 0, self.size);
+        let mut line = self.size;
+        while at < now.size && now != seen {
+            let b = read(file, at, (at + BIG_CHUNK).min(now.size))?;
+            if b.is_empty() {
+                break;
+            }
+            for i in memchr_iter(b'\n', &b) {
+                let end = at + i as u64 + 1;
+                starts.push(line);
+                // a line that is all in this chunk is looked into; a longer one is one thing
+                things += match usize::try_from(line.checked_sub(at).unwrap_or(u64::MAX)) {
+                    Ok(from) if from <= i => shown(&row(*format, "", &b[from..=i], line, end, 1)),
+                    _ => 1,
+                };
+                line = end;
+            }
+            at += b.len() as u64;
+        }
+        self.stamp = Some(now);
+        if line > self.size {
+            if !self.settled {
+                let (found, settled) = format_of(&read(file, 0, line.min(CHUNK))?);
+                if found.is_some_and(|f| f != *format) {
+                    return Ok(News::Other);
+                }
+                self.settled = settled;
+            }
+            self.before = trace(file, line)?;
+            (self.size, self.loose) = (line, 0);
+            return Ok(News::Grown { starts, things });
+        }
+        if waits && since(now.mtime) >= QUIET && now.size - self.size <= LONGEST_ROW {
+            self.loose = now.size;
+            let last = read(file, self.size, now.size)?;
+            if whole(&last) {
+                let r = row(*format, "", &last, self.size, now.size, FIRST);
+                return Ok(News::Loose(Row { trouble: Some(Trouble::Unterminated), ..r }));
+            }
+        }
+        Ok(News::Nothing)
+    }
+
+    /// Read it again after it was found to be another. False when that has to wait: one document that is being
+    /// written isn't whole.
+    pub fn renew(&mut self) -> Result<bool, String> {
+        if self.database.is_some() {
+            return Ok(true); // following it has read it
+        }
+        let new = Session::open(&self.name)?;
+        if self.is_document() && !new.is_document() && new.stamp.is_some_and(|s| since(s.mtime) < QUIET) {
+            return Ok(false);
+        }
+        *self = new;
+        Ok(true)
+    }
+
+    /// Give an end without a line end once more: what was shown of it is gone from the screen.
+    pub fn loose_again(&mut self) {
+        self.loose = 0;
+    }
+
+    /// Whether the results of calls can be found by the calls' ids.
+    #[must_use]
+    pub fn pairs(&self) -> bool {
+        match &self.body {
+            Body::Rows(_) => true,
+            Body::File { format, .. } => super::index::key_of(*format).is_some(),
+        }
+    }
+
+    /// Whether it is one document, which can't be read while it is being written.
+    #[must_use]
+    pub fn is_document(&self) -> bool {
+        self.stamp.is_some() && matches!(self.body, Body::Rows(_))
     }
 
     /// The first rows.
@@ -457,11 +707,18 @@ mod tests {
         torn.truncate(torn.len() - 7);
         let (_f, s) = session(&torn);
         assert_eq!((s.tail().unwrap().rows.len(), s.size), (1, line(1, 2).len() as u64));
-        // a whole row without its line end
+        // a whole row without its line end is held back while someone may be writing it
         let text = line(1, 2) + line(2, 2).trim_end();
-        let (_f, s) = session(text.as_bytes());
-        let w = s.tail().unwrap();
-        assert_eq!((w.rows.len(), w.rows[1].trouble, w.end), (2, Some(Trouble::Unterminated), text.len() as u64));
+        let (f, mut s) = session(text.as_bytes());
+        assert_eq!((s.tail().unwrap().rows.len(), s.follow().unwrap()), (1, News::Nothing));
+        f.as_file().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5)).unwrap();
+        let mut s = {
+            drop(s);
+            Session::open(f.path().to_str().unwrap()).unwrap()
+        };
+        let News::Loose(r) = s.follow().unwrap() else { panic!() };
+        assert_eq!((r.trouble, r.start, r.end), (Some(Trouble::Unterminated), s.size, text.len() as u64));
+        assert_eq!(s.follow().unwrap(), News::Nothing);
         let (_f, s) = session(b"");
         assert_eq!(s.tail().unwrap(), Window::default());
         let (_f, s) = session((line(1, 2) + "what\n" + &line(2, 2)).as_bytes());
@@ -499,5 +756,99 @@ mod tests {
         // past what is read, and in a line that is cut there: it isn't guessed at
         assert_eq!(title(result.repeat(12) + &said("late")).title, Title::NotYet);
         assert_eq!(title(said(&"long ".repeat(300_000))).title, Title::NotYet);
+    }
+
+    #[test]
+    fn follows_a_file_through_everything() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let name = path.to_str().unwrap();
+        let append = |s: &str| fs::File::options().append(true).open(&path).unwrap().write_all(s.as_bytes()).unwrap();
+        fs::write(&path, "").unwrap();
+        let mut s = Session::open(name).unwrap();
+        // from nothing: only now is its format known
+        append(&line(1, 1));
+        assert_eq!(s.follow().unwrap(), News::Other);
+        let mut s = Session::open(name).unwrap();
+        append(&line(2, 1));
+        let first = line(1, 1).len() as u64;
+        assert_eq!(s.follow().unwrap(), News::Grown { starts: vec![first], things: 1 });
+        assert_eq!((s.follow().unwrap(), s.tail().unwrap().rows.len()), (News::Nothing, 2));
+        // a line in two writes, cut in the middle of a character
+        let l = line(3, 4).into_bytes();
+        let cut = l.iter().position(|b| *b == 0xC3).unwrap() + 1;
+        let mut f = fs::File::options().append(true).open(&path).unwrap();
+        f.write_all(&l[..cut]).unwrap();
+        assert_eq!(s.follow().unwrap(), News::Nothing);
+        f.write_all(&l[cut..]).unwrap();
+        assert!(matches!(s.follow().unwrap(), News::Grown { things: 1, .. }));
+        // many at once, longer than one read
+        let many: String = (0..40).map(|n| line(n, 30_000)).collect();
+        append(&many);
+        let News::Grown { starts, things } = s.follow().unwrap() else { panic!() };
+        assert_eq!(starts.len(), 40);
+        assert!(things == 40 && s.size == fs::metadata(&path).unwrap().len());
+        for (i, w) in starts.windows(2).enumerate() {
+            assert_eq!(w[1] - w[0], line(i, 30_000).len() as u64);
+        }
+        // everything that makes it another file
+        let other = |what: &str, act: &dyn Fn()| {
+            fs::write(&path, line(1, 1) + &line(2, 9) + &line(3, 9)).unwrap();
+            let mut s = Session::open(name).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            act();
+            assert_eq!(s.follow().unwrap(), News::Other, "{what}");
+        };
+        other("cut", &|| fs::File::options().write(true).open(&path).unwrap().set_len(first).unwrap());
+        other("emptied and written shorter", &|| fs::write(&path, line(9, 1)).unwrap());
+        other("rewritten in the same size", &|| fs::write(&path, line(1, 1) + &line(2, 9) + &line(4, 9)).unwrap());
+        other("rewritten longer", &|| fs::write(&path, line(5, 9) + &line(6, 9) + &line(7, 9) + &line(8, 9)).unwrap());
+        other("replaced", &|| {
+            fs::write(dir.path().join("new"), line(1, 1) + &line(2, 9) + &line(3, 9)).unwrap();
+            fs::rename(dir.path().join("new"), &path).unwrap();
+        });
+        let keep = fs::File::open(&path).unwrap(); // so its number isn't used again
+        other("removed and made again", &|| {
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, line(1, 1) + &line(2, 9) + &line(3, 9) + &line(4, 1)).unwrap();
+        });
+        drop(keep);
+        let mut s = Session::open(name).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(s.follow().unwrap(), News::Gone);
+    }
+
+    #[test]
+    fn the_next_thing_the_person_said() {
+        let result = |size: usize| {
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"1\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"{}\"}}]}}}}\n",
+                "x".repeat(size)
+            )
+        };
+        let (mut text, mut said) = (String::new(), vec![]);
+        for n in 0..60 {
+            if [0, 7, 8, 40, 59].contains(&n) {
+                said.push(text.len() as u64);
+                text += &line(n, 5);
+            } else {
+                text += &result([10, 300_000, 5000, 1_500_000][n % 4]);
+            }
+        }
+        let (_f, s) = session(text.as_bytes());
+        let (mut at, mut found) = (0, vec![]);
+        while let Some(w) = s.mine(at, true, || false).unwrap() {
+            found.push(w.start);
+            at = w.rows[0].end;
+        }
+        assert_eq!(found, said);
+        let (mut at, mut found) = (s.size, vec![]);
+        while let Some(w) = s.mine(at, false, || false).unwrap() {
+            found.insert(0, w.start);
+            at = w.start;
+        }
+        assert_eq!(found, said);
+        assert!(s.mine(0, true, || true).unwrap().is_none());
     }
 }

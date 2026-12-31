@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use ct_sys::{Matters, matters};
+
 use super::catalog::{self, Catalog, Database, Stamp};
 use super::session::Label;
-use super::tree::{Found, Listing, Tree};
+use super::tree::{Change, Found, Listing, Tree};
+use super::watch::Watch;
 use super::work::{Labels, Msg};
 use crate::env::Env;
 use crate::sources::sources;
@@ -21,6 +24,14 @@ pub enum Note {
     Listed(Database, Listing, Duration),
     /// All databases of one source have been listed.
     ListedAll(&'static str),
+    /// Something happened to these files.
+    Touched(Vec<String>),
+    /// Look at everything now.
+    Sweep,
+    /// Whether the list is on the screen.
+    Shown(bool),
+    /// What hears of changes. Everything found from now on is told to it.
+    Watch(Arc<Watch>),
     Stop(Sender<()>),
 }
 
@@ -28,6 +39,12 @@ pub enum Note {
 const NEWEST: usize = 500;
 /// The catalog is saved when nothing has been said for this long.
 const QUIET: Duration = Duration::from_secs(1);
+/// But not more often than this: with an agent at work something is always changing.
+const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// While the list is on the screen, every file and folder is checked this often.
+const SWEEP: Duration = Duration::from_secs(2);
+/// Files that change all the time are looked at this often.
+const TOUCH: Duration = Duration::from_millis(50);
 
 pub struct Keeper {
     tree: Tree,
@@ -41,6 +58,9 @@ pub struct Keeper {
     /// The sources whose databases are being listed.
     listing: HashSet<&'static str>,
     said_skipped: Vec<String>,
+    watch: Option<Arc<Watch>>,
+    shown: bool,
+    touched: HashSet<String>,
 }
 
 /// What a catalog is for: where sessions are looked for, and the home folder its keys are written with.
@@ -70,8 +90,13 @@ pub fn start(env: &Env, to: Sender<Msg>) -> (Sender<Note>, Arc<Labels>) {
             labels: theirs,
             listing: HashSet::new(),
             said_skipped: vec![],
+            watch: None,
+            shown: true,
+            touched: HashSet::new(),
         };
+        matters(Matters::Now); // the first screen waits for it
         keeper.begin();
+        matters(Matters::Later);
         keeper.run(&notes, &env);
     });
     (tell, labels)
@@ -108,7 +133,39 @@ impl Keeper {
     fn check_files(&mut self, names: Vec<Arc<str>>) {
         let mut found = Found::default();
         self.tree.check_files(&names, &mut found);
+        self.watch_changed(&found);
         tell(&self.to, &self.labels, found);
+    }
+
+    fn watch_changed(&self, found: &Found) {
+        if let Some(w) = &self.watch {
+            w.recent(found.changes.iter().filter_map(|c| match c {
+                Change::Now(r) => Some(Arc::clone(&r.name)),
+                Change::Gone(_) => None,
+            }));
+        }
+    }
+
+    /// The same check as at the start.
+    fn sweep(&mut self) {
+        let all = self.tree.files(0);
+        self.check_files(all);
+        self.check_places();
+        if let Some(w) = &self.watch {
+            w.folders(self.tree.sources.iter().map(|s| s.base.clone()));
+        }
+    }
+
+    /// Look at the files that something happened to.
+    fn check_touched(&mut self) {
+        let paths: Vec<String> = self.touched.drain().collect();
+        let (files, others) = self.tree.touched(&paths);
+        if !files.is_empty() {
+            self.check_files(files);
+        }
+        if others {
+            self.check_places();
+        }
     }
 
     /// Look for new files, and start listing the databases that have changed.
@@ -133,6 +190,7 @@ impl Keeper {
         let me = self.me.clone();
         let how: Vec<_> = all.iter().map(|d| self.tree.sources[usize::from(d.source)].database).collect();
         std::thread::spawn(move || {
+            matters(Matters::Later);
             for (d, how) in all.into_iter().zip(how) {
                 let Some(how) = how else { continue };
                 let began = Instant::now();
@@ -158,20 +216,57 @@ impl Keeper {
     }
 
     fn run(&mut self, notes: &Receiver<Note>, env: &Env) {
+        let began = Instant::now();
+        let (mut sweep_at, mut touch_at, mut heard_at) = (began + SWEEP, began, began);
+        let mut saved_at: Option<Instant> = None;
         loop {
-            match notes.recv_timeout(QUIET) {
-                Ok(Note::Stop(done)) => {
-                    self.save(env);
-                    let _ = done.send(());
-                    return;
-                }
-                Ok(note) => self.hear(note),
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.listing.is_empty() {
-                        self.save(env);
-                    }
-                }
+            let save_at = match saved_at {
+                None => (heard_at + QUIET).min(began + 10 * QUIET),
+                Some(at) => at + SAVE_EVERY,
+            };
+            let saves = self.tree.changed && self.listing.is_empty() && self.file.is_some();
+            let times = [
+                self.shown.then_some(sweep_at),
+                (!self.touched.is_empty()).then_some(touch_at),
+                saves.then_some(save_at),
+            ];
+            let next = times.into_iter().flatten().min().unwrap_or_else(|| Instant::now() + SAVE_EVERY);
+            let mut note = match notes.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(note) => Some(note),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
+            };
+            while let Some(n) = note {
+                heard_at = Instant::now();
+                match n {
+                    Note::Stop(done) => {
+                        self.save(env);
+                        let _ = done.send(());
+                        return;
+                    }
+                    Note::Sweep => sweep_at = heard_at,
+                    Note::Shown(shown) => {
+                        if shown && !self.shown {
+                            sweep_at = heard_at;
+                        }
+                        self.shown = shown;
+                    }
+                    n => self.hear(n),
+                }
+                note = notes.try_recv().ok();
+            }
+            let now = Instant::now();
+            if self.shown && now >= sweep_at {
+                self.sweep();
+                sweep_at = Instant::now() + SWEEP;
+            }
+            if !self.touched.is_empty() && now >= touch_at {
+                self.check_touched();
+                touch_at = Instant::now() + TOUCH;
+            }
+            if saves && now >= save_at {
+                self.save(env);
+                saved_at = Some(Instant::now());
             }
         }
     }
@@ -186,13 +281,19 @@ impl Keeper {
             Note::Listed(d, listing, took) => {
                 let mut found = Found::default();
                 self.tree.listed(d, listing, took, &mut found);
+                self.watch_changed(&found);
                 tell(&self.to, &self.labels, found);
             }
             Note::ListedAll(harness) => {
                 self.listing.remove(harness);
                 self.say_waiting();
             }
-            Note::Stop(_) => {}
+            Note::Touched(paths) => self.touched.extend(paths),
+            Note::Watch(w) => {
+                w.folders(self.tree.sources.iter().map(|s| s.base.clone()));
+                self.watch = Some(w);
+            }
+            Note::Sweep | Note::Shown(_) | Note::Stop(_) => {}
         }
     }
 

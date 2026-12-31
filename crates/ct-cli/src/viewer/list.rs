@@ -42,6 +42,8 @@ pub struct List {
     /// The picked session stays picked wherever it moves to.
     picked: Option<Arc<str>>,
     position: usize,
+    /// Whether the one at the top is held on to as well, and not whichever is the newest.
+    holds: bool,
     top: usize,
     height: usize,
     home: String,
@@ -149,7 +151,9 @@ impl List {
         }
     }
 
-    pub fn label(&mut self, labels: Vec<(Arc<str>, Label)>) {
+    /// Take in what was read. False when it is what was known.
+    pub fn label(&mut self, labels: Vec<(Arc<str>, Label)>) -> bool {
+        let mut new = false;
         for (name, label) in labels {
             let row = match self.at.get(&name) {
                 Some(&i) => self.newer[i].row.clone(),
@@ -160,8 +164,10 @@ impl List {
             };
             if row.label != label {
                 self.put(Row { label, ..row });
+                new = true;
             }
         }
+        new
     }
 
     /// Work out which sessions the filter leaves, the ones with every word of it, and their order.
@@ -214,6 +220,9 @@ impl List {
     pub fn set_filter(&mut self, filter: String) {
         if filter != self.filter {
             (self.filter, self.top, self.stale) = (filter, 0, true);
+            if self.position == 0 {
+                self.picked = None; // the first that fits
+            }
             self.refresh();
         }
     }
@@ -224,6 +233,21 @@ impl List {
             Some(n) => Cow::Borrowed(&self.newer[n].row.name),
             None => self.catalog.name(i).into(),
         }
+    }
+
+    /// From now on the picked session stays picked wherever it is. Before, at the top, it is the newest there is.
+    pub fn hold(&mut self) {
+        if !self.holds {
+            self.refresh();
+            self.holds = true;
+            self.pick(self.position);
+        }
+    }
+
+    /// The sessions on the screen.
+    #[must_use]
+    pub fn in_sight(&self) -> Vec<Arc<str>> {
+        self.shown.iter().skip(self.top).take(self.height).map(|i| self.name(*i).into()).collect()
     }
 
     /// The sessions beside the picked one: the next one, and the one before.
@@ -243,7 +267,7 @@ impl List {
     /// its place.
     fn find_picked(&mut self) {
         let Some(picked) = &self.picked else {
-            self.position = 0;
+            self.pick(0);
             return;
         };
         let number = match self.at.get(picked) {
@@ -283,8 +307,7 @@ impl List {
 
     fn pick(&mut self, at: usize) {
         self.position = at.min(self.shown.len().saturating_sub(1));
-        // At the top nothing is held on to: the newest session is picked, whichever that is.
-        let held = self.shown.get(self.position).filter(|_| self.position > 0);
+        let held = self.shown.get(self.position).filter(|_| self.position > 0 || self.holds);
         self.picked = held.map(|i| self.name(*i).into());
         self.keep_in_sight();
     }

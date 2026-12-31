@@ -67,7 +67,8 @@ fn answer(env: &Env, op: &str, args: &[Value]) -> Result<Value, String> {
                 }
                 let mut quick: Vec<_> = tree.names().into_iter().map(|(h, n)| (h, n.to_string())).collect();
                 let mut full: Vec<_> = found.sessions.iter().map(|s| (s.harness, s.path.clone())).collect();
-                (quick.sort(), full.sort());
+                quick.sort();
+                full.sort();
                 assert_eq!(quick, full);
             }
             assert!(found.sessions.is_sorted_by(|a, b| a.modified >= b.modified));

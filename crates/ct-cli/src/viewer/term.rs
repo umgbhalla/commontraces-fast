@@ -61,8 +61,8 @@ impl Frame {
     }
 }
 
-const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h";
-const LEAVE: &str = "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l";
+const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
+const LEAVE: &str = "\x1b[0m\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l";
 
 #[derive(Default)]
 struct Next {
@@ -84,6 +84,7 @@ impl Screen {
         let next = Arc::new((Mutex::new(Next::default()), Condvar::new()));
         let theirs = Arc::clone(&next);
         let writer = std::thread::Builder::new().name("writer".into()).spawn(move || {
+            ct_sys::matters(ct_sys::Matters::Now);
             if write(ENTER).and_then(|()| write_frames(&theirs)).is_err() {
                 gone();
             }
