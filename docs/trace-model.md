@@ -32,6 +32,19 @@ Structure only. Names with a number in them (state_5.sqlite) change between vers
 | Earlier versions of edited files | file-history/, named by rows file-history-snapshot and file-history-delta |
 | Prompts typed | history.jsonl |
 
+Measured while the reader was written, 2026-12-31:
+
+- **Sizes.** The logs are far larger than some hundred MB: many GB together, and one session can be near a GB. So a list can't read them whole. It doesn't have to: the harness repeats the names (custom-title, agent-name, ai-title) and cost-state over and over, and in every file the last of them is within the last tens of KB.
+- **Forks.** Some sessions begin with the same rows, copied with the same uuids. Hardly any is wholly inside another. The copied rows can keep the sessionId of the session they came from, so sessionId in a row isn't always the file's.
+- **Rows twice.** Rows can be written a second time in one file with the same uuid and timestamp, some with another parentUuid. They are shown once.
+- **Branches.** Nearly all rows with a sibling are results of calls made at the same time. Few branches are prompts that were taken back.
+- **REPL.** Tools that a REPL script calls have rows of their own (isVirtual, turnCompanion), with an empty tool_result: only toolUseResult has the output. A REPL call can return "(dispatched #N)" (asyncDispatched, evalId); what came of it is an event, kind="repl-eval" eval="N", in the result of a later Poll or in a poll_events attachment.
+- **bashEditDiff** has the files a command changed, with hunks like structuredPatch's.
+- **Who said it.** origin.kind is human, peer, coordinator, task-notification or auto-continuation; turnOrigin has sdk, host_synthetic and scheduled too. Prompts typed while the agent was at work are only in queued_command attachments. Messages of other sessions are isMeta with origin peer.
+- **Agents.** meta.json has finished: true when an agent has ended, enclosingToolUseId for the REPL call around it, and model. A run's journal.jsonl has a result row for each agent that has ended. An agent started by another agent (spawnDepth 2) lies in the same folder: only the log that has its toolUseId says whose it is.
+- sessions/PID.json: status is busy or idle. nameSource says whether the person gave the name (user) or not (auto, derived).
+- Not shown yet: SESSION/remote-control/*.jsonl, subagents/model-calls/*.jsonl.record, agent-ID.prefix.json.
+
 Rows are a tree by uuid and parentUuid; compact_boundary goes on through logicalParentUuid. What matters in them:
 - user and assistant: text, thinking, tool_use, tool_result, image.
 - **toolUseResult**, beside a tool_result, is the result in parts. ct ignores it today. Bash: stdout, stderr, interrupted, returnCodeInterpretation, backgroundTaskId, bashEditDiff. Edit and Write: filePath, structuredPatch, originalFile. REPL: code, result, error. Agent: agentId, prompt, resolvedModel. Workflow: runId, transcriptDir. AskUserQuestion: questions, answers. WebSearch: results.
