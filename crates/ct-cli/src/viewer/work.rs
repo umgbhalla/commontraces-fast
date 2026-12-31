@@ -100,6 +100,8 @@ pub struct Summary {
     pub left: usize,
     /// Whether gitleaks read it. Only a person can turn it off: when it fails, nothing is shown.
     pub gitleaks: bool,
+    /// Whether the privacy model looked for names, or why it didn't.
+    pub model: Result<(), String>,
 }
 
 /// What came of it.
@@ -645,7 +647,7 @@ fn clean(env: Env, turn: u64, name: Arc<str>, me: Asker, to: Sender<Msg>) {
         let made = if size > MOST_CLEANED {
             Err(format!("it is {}, and at most {} is cleaned to be looked at", how_big(size), how_big(MOST_CLEANED)))
         } else {
-            prep(&env, &name, true, &mut say)
+            prep(&env, &name, true, None, &mut say)
         };
         let made = made.and_then(|c| {
             let gitleaks = match c.gitleaks {
@@ -655,7 +657,15 @@ fn clean(env: Env, turn: u64, name: Arc<str>, me: Asker, to: Sender<Msg>) {
             };
             let row = |l: &str| DbRow { format: Format::Pi, role: String::new(), data: l.into() };
             let rows: Vec<DbRow> = c.text.lines().map(row).collect();
-            Ok((rows.into(), Summary { replaced: c.red.replaced().len(), left: c.left.len(), gitleaks }))
+            Ok((
+                rows.into(),
+                Summary {
+                    replaced: c.red.replaced().len(),
+                    left: c.left.len(),
+                    gitleaks,
+                    model: c.model.ran.map(drop),
+                },
+            ))
         });
         let made = made.map_err(|why| format!("It can't be shown cleaned: {why}. c shows it as it was written."));
         me.send(Ask::Cleaned { turn, name, made });

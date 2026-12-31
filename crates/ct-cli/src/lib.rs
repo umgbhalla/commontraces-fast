@@ -2,11 +2,17 @@
 //!
 //! It lives beside the Python cli and writes nothing of the Python's: see env::Env.
 
+pub mod args;
+pub mod commands;
 pub mod config;
 pub mod env;
 pub mod folders;
 pub mod gitleaks;
+pub mod listing;
+pub mod model;
+pub mod out;
 pub mod prep;
+pub mod prepare;
 pub mod sources;
 pub mod sqlite;
 pub mod viewer;

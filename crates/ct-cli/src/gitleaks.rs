@@ -22,14 +22,28 @@ pub fn kept(env: &Env) -> PathBuf {
     env.cache_dir().join("gitleaks").join(VERSION).join(if cfg!(windows) { "gitleaks.exe" } else { "gitleaks" })
 }
 
+/// Where the gitleaks is that would run, if it is here, and whether the person turned it off.
+#[must_use]
+pub fn here(env: &Env) -> (Option<PathBuf>, bool) {
+    match env.var("COMMONTRACES_GITLEAKS").map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if is_off(n) => (None, true),
+        Some(n) => (Some(PathBuf::from(n)).filter(|p| p.is_file()), false),
+        None => (Some(kept(env)).filter(|p| p.is_file()), false),
+    }
+}
+
+fn is_off(named: &str) -> bool {
+    ["off", "0", "no", "false"].contains(&named.to_lowercase().as_str())
+}
+
 /// The gitleaks to run, fetched when it isn't here. None when the person turned it off. An error says why it can't
 /// run, and then nothing may be taken for clean. say hears when it is fetched.
 pub fn ready(env: &Env, say: &mut dyn FnMut(&str)) -> Result<Option<Gitleaks>, String> {
     static ONE: Mutex<()> = Mutex::new(());
     let named = env.var("COMMONTRACES_GITLEAKS").map(str::trim).filter(|n| !n.is_empty());
     if let Some(named) = named {
-        return match named.to_lowercase().as_str() {
-            "off" | "0" | "no" | "false" => Ok(None),
+        return match named {
+            _ if is_off(named) => Ok(None),
             _ if std::path::Path::new(named).is_file() => Ok(Some(Gitleaks::new(named))),
             _ => Err("COMMONTRACES_GITLEAKS names a file that isn't there".into()),
         };

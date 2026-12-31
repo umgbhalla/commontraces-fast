@@ -172,10 +172,16 @@ impl Source {
 
     /// The sessions in one of this source's files. None for a file too small to hold one, and an error in words
     /// for a database that is locked or in a form ct doesn't know.
-    pub fn sessions(&self, path: &Path, include_sub: bool) -> Result<Vec<Session>, String> {
+    /// measured: whether their sizes are wanted. Without them the size of one in a database may be 0.
+    pub fn sessions(&self, path: &Path, include_sub: bool, measured: bool) -> Result<Vec<Session>, String> {
         let Some(name) = path.to_str() else { return Err(format!("{}: its name isn't UTF-8", path.display())) };
         if let Some(db) = self.database {
-            let found = db.sessions(path, include_sub).map_err(|e| format!("{name}: {e}"))?;
+            let found = if measured || include_sub {
+                db.sessions(path, include_sub)
+            } else {
+                db.quick_sessions(path).map(|all| all.into_iter().map(|s| s.0).collect())
+            };
+            let found = found.map_err(|e| format!("{name}: {e}"))?;
             return Ok(found
                 .into_iter()
                 .map(|l| Session {
@@ -275,9 +281,9 @@ pub struct Discovered {
     pub skipped: Vec<String>,
 }
 
-/// Every session on this machine. Each place is looked in on a thread of its own.
+/// Every session on this machine. measured is as for Source::sessions. Each place is looked in on a thread of its own.
 #[must_use]
-pub fn discover(env: &Env, include_sub: bool) -> Discovered {
+pub fn discover(env: &Env, include_sub: bool, measured: bool) -> Discovered {
     let mut out = Discovered::default();
     let places = sources(env);
     std::thread::scope(|scope| {
@@ -285,7 +291,9 @@ pub fn discover(env: &Env, include_sub: bool) -> Discovered {
             .iter()
             .filter(|s| s.base.is_dir())
             .map(|s| {
-                scope.spawn(move || s.files(include_sub).iter().map(|f| s.sessions(f, include_sub)).collect::<Vec<_>>())
+                scope.spawn(move || {
+                    s.files(include_sub).iter().map(|f| s.sessions(f, include_sub, measured)).collect::<Vec<_>>()
+                })
             })
             .collect();
         for look in looks {

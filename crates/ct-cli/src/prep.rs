@@ -1,17 +1,16 @@
 //! Cleaning a session on this machine: converted to the shared format, which drops its folder and ids, then the rules,
-//! then gitleaks. What comes out is what would be uploaded.
+//! then gitleaks, then the privacy model if it is installed. What comes out is what would be uploaded.
 
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 
-use ct_core::json::Value;
 use ct_core::redact::{Redactor, scan_secrets};
 use ct_core::{convert, pictures, trace};
 use ct_gitleaks::Report;
 
 use crate::env::Env;
-use crate::{gitleaks, sqlite};
+use crate::{gitleaks, model, sqlite};
 
 /// What the pass with gitleaks did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +29,7 @@ pub struct Cleaned {
     pub harness: String,
     pub red: Redactor,
     pub gitleaks: Pass,
+    pub model: model::Report,
     /// The rows where a secret still shows, to the rules or to gitleaks, from 1.
     pub left: Vec<usize>,
 }
@@ -50,28 +50,34 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
 }
 
-/// A session in the shared format, with nothing taken out yet, and its agent. An error is in words.
-fn shared(name: &str, images: bool) -> Result<(String, String), String> {
+/// A session's messages with nothing taken out yet, its agent and its model. An error is in words.
+pub fn open(name: &str, images: bool) -> Result<convert::Session, String> {
     let (path, id) = sqlite::split_ref(name);
     let path = Path::new(path);
-    let (harness, model, msgs) = if sqlite::is_database(path) {
+    if sqlite::is_database(path) {
         let mut found = sqlite::read(path, id).map_err(|e| e.to_string())?;
         pictures::finish(&mut found.msgs, images).map_err(|e| e.to_string())?;
-        (Value::from(found.harness.name()), found.model, found.msgs)
-    } else {
-        let raw = read_text(path).map_err(|e| e.to_string())?;
-        let s = convert::detect_and_convert(&raw, images).map_err(|e| e.to_string())?;
-        (s.harness, s.model, s.msgs)
-    };
-    if msgs.is_empty() {
-        return Err("no messages found".into());
+        return Ok(convert::Session { harness: found.harness.name().into(), model: found.model, msgs: found.msgs });
     }
-    Ok((trace::to_sts(&harness, &model, &msgs, "", &random_id()), harness.as_str().unwrap_or_default().to_owned()))
+    let raw = read_text(path).map_err(|e| e.to_string())?;
+    convert::detect_and_convert(&raw, images).map_err(|e| e.to_string())
 }
 
-/// Clean a session. say hears what is being done when it can take long.
-pub fn prep(env: &Env, name: &str, images: bool, say: &mut dyn FnMut(&str)) -> Result<Cleaned, String> {
-    let (raw, harness) = shared(name, images)?;
+/// Clean a session. use_model is as for model::step. say hears what is being done when it can take long.
+pub fn prep(
+    env: &Env,
+    name: &str,
+    images: bool,
+    use_model: Option<bool>,
+    say: &mut dyn FnMut(&str),
+) -> Result<Cleaned, String> {
+    let s = open(name, images)?;
+    if s.msgs.is_empty() {
+        return Err("no messages found".into());
+    }
+    let raw = trace::to_sts(&s.harness, &s.model, &s.msgs, "", &random_id());
+    let harness = s.harness.as_str().unwrap_or_default().to_owned();
+    drop(s.msgs);
     let mut red = Redactor::new();
     let mut text = red.apply_structured(&raw).map_err(|e| e.to_string())?;
     drop(raw);
@@ -80,11 +86,12 @@ pub fn prep(env: &Env, name: &str, images: bool, say: &mut dyn FnMut(&str)) -> R
         Ok(Some(g)) => g.clean(&mut red, &mut text).map_or_else(|e| Pass::Failed(e.to_string()), Pass::Ran),
         Err(why) => Pass::Failed(why),
     };
+    let model = model::step(env, &mut red, &mut text, use_model, say)?;
     let mut left: BTreeSet<usize> = scan_secrets(&text).map_err(|e| e.to_string())?.iter().map(|l| l.line).collect();
     if let Pass::Ran(r) = &gitleaks {
         left.extend(&r.left);
     }
-    Ok(Cleaned { text, harness, red, gitleaks, left: left.into_iter().collect() })
+    Ok(Cleaned { text, harness, red, gitleaks, model, left: left.into_iter().collect() })
 }
 
 #[cfg(test)]
@@ -110,7 +117,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = session(dir.path());
         let env = Env::of(&dir.path().to_string_lossy(), &[("COMMONTRACES_GITLEAKS", "Off")]);
-        let c = prep(&env, &name, true, &mut |_| {}).unwrap();
+        let c = prep(&env, &name, true, None, &mut |_| {}).unwrap();
         assert_eq!((c.gitleaks, c.harness.as_str(), c.red.replaced().len()), (Pass::Off, "claude-code", 2));
         assert!(!c.text.contains(KEY) && !c.text.contains("ann.lee") && !c.text.contains("secret-place"));
         assert_eq!(c.text.lines().count(), 3);
@@ -126,7 +133,7 @@ mod tests {
             (("COMMONTRACES_OFFLINE", "1"), "COMMONTRACES_OFFLINE is set"),
             (("COMMONTRACES_GITLEAKS", "/usr/bin/false"), "gitleaks stopped with an error"),
         ] {
-            let c = prep(&Env::of(&home, &[vars]), &name, true, &mut |_| {}).unwrap();
+            let c = prep(&Env::of(&home, &[vars]), &name, true, None, &mut |_| {}).unwrap();
             assert!(matches!(&c.gitleaks, Pass::Failed(w) if w.contains(why)), "{:?}", c.gitleaks);
         }
     }
@@ -135,8 +142,8 @@ mod tests {
     fn nothing_to_clean() {
         let dir = tempfile::tempdir().unwrap();
         let env = Env::of(&dir.path().to_string_lossy(), &[("COMMONTRACES_GITLEAKS", "off")]);
-        assert!(prep(&env, &dir.path().join("none").to_string_lossy(), true, &mut |_| {}).is_err());
+        assert!(prep(&env, &dir.path().join("none").to_string_lossy(), true, None, &mut |_| {}).is_err());
         std::fs::write(dir.path().join("b.jsonl"), "{\"type\":\"session\"}\n").unwrap();
-        assert!(prep(&env, &dir.path().join("b.jsonl").to_string_lossy(), true, &mut |_| {}).is_err());
+        assert!(prep(&env, &dir.path().join("b.jsonl").to_string_lossy(), true, None, &mut |_| {}).is_err());
     }
 }

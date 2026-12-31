@@ -337,7 +337,8 @@ fn stops_on_a_signal_and_without_a_terminal() {
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     v.ends();
     let out = Command::new(env!("CARGO_BIN_EXE_ct")).env("HOME", home.path()).stdin(Stdio::null()).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: ct"), "{out:?}");
     let wrote: Vec<_> = walk(home.path()).into_iter().filter(|p| p.is_file()).collect();
     let own = home.path().join(".cache/commontraces-ct");
     assert!(!wrote.is_empty() && wrote.iter().all(|p| p.starts_with(&own)), "{wrote:?}");
@@ -706,6 +707,30 @@ fn the_cleaned_view() {
     assert!(s.contains(key) && !s.contains("session cleaned"), "{s}");
     v.keys("qq");
     v.ends();
+
+    // with the privacy model there, names go too
+    let model = home.path().join(".cache/commontraces-ct/model-env");
+    std::fs::create_dir_all(model.join("bin")).unwrap();
+    std::fs::write(model.join("kinds"), "onnx").unwrap();
+    let tag = "{\"field\": 0, \"start\": 0, \"end\": 5, \"label\": \"PERSON\", \"score\": 0.9}";
+    for (does, says) in [
+        (
+            format!("cat > /dev/null; echo '@progress 1 2' >&2; sleep 0.3; echo '[{tag}]'"),
+            "3 values taken out, names too",
+        ),
+        ("cat > /dev/null; echo broken >&2; exit 1".into(), "names may still be in it: the model stopped"),
+    ] {
+        let made = stand_in(home.path(), "python", &does);
+        std::fs::rename(made, model.join("bin/python")).unwrap();
+        let mut v = Viewer::with(home.path(), 140, 30, &[("COMMONTRACES_GITLEAKS", &works)]);
+        v.has(key);
+        v.keys("c");
+        let s = v.has(says);
+        assert_eq!(s.contains("[PERSON_1] to [EMAIL_1]"), says.contains("too"), "{s}");
+        v.keys("qq");
+        v.ends();
+    }
+    std::fs::remove_dir_all(model).unwrap();
 
     let mut v = Viewer::with(home.path(), 90, 24, &[("COMMONTRACES_GITLEAKS", &fails)]);
     v.has("live");

@@ -47,7 +47,7 @@ fn answer(env: &Env, op: &str, args: &[Value]) -> Result<Value, String> {
     Ok(match op {
         "discover" => {
             let sub = args[0].truthy();
-            let found = sources::discover(env, sub);
+            let found = sources::discover(env, sub, true);
             let places = sources::sources(env);
             for s in &found.sessions {
                 let file = Path::new(sqlite::split_ref(&s.path).0);
@@ -102,7 +102,7 @@ fn answer(env: &Env, op: &str, args: &[Value]) -> Result<Value, String> {
         "folder" => sources::session_folder(&path(0)).map(|f| tilde(&f)).into(),
         "read" => read(&path(0))?,
         "prep" => {
-            let c = prep(env, &path(0), true, &mut |_| {})?;
+            let c = prep(env, &path(0), true, Some(false), &mut |_| {})?;
             let (head, rows) = c.text.split_once('\n').unwrap();
             let Ok(Value::Dict(mut head)) = json::loads(head) else { panic!("{head}") };
             assert!(head.shift_remove("id").is_some_and(|id| id.as_str().unwrap().len() == 16));

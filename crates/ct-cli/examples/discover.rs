@@ -9,7 +9,7 @@ fn main() {
     let env = Env::from_system();
     for _ in 0..5 {
         let t = Instant::now();
-        let found = discover(&env, false);
+        let found = discover(&env, false, true);
         let took = t.elapsed();
         let t = Instant::now();
         let with_folder = found.sessions.iter().filter(|s| session_folder(&s.path).is_some()).count();

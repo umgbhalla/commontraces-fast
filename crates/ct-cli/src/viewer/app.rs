@@ -525,8 +525,19 @@ impl App {
             if s.left > 0 {
                 t.add(Style::BAD, &format!("   {} {rows} may still have a secret", commas(s.left as u64)));
             }
+            if let Err(why) = &s.model
+                && !why.contains("isn't installed")
+            {
+                t.add(Style::BAD, &format!("   names may still be in it: {why}"));
+            }
             let values = if s.replaced == 1 { "value" } else { "values" };
-            t.add(Style::DIM, &format!("   {} {values} taken out, names not looked for", commas(s.replaced as u64)));
+            t.add(Style::DIM, &format!("   {} {values} taken out", commas(s.replaced as u64)));
+            // a model that isn't there is no trouble, but one that stopped is
+            match &s.model {
+                Ok(()) => t.add(Style::DIM, ", names too"),
+                Err(why) if why.contains("isn't installed") => t.add(Style::DIM, ", names not looked for"),
+                Err(_) => &mut t,
+            };
         }
         if let Some(p) = self.pane.percent().filter(|_| reader_shown && !self.help) {
             t.add(Style::DIM, &format!("   {p}%"));
