@@ -17,6 +17,7 @@ import random
 import sqlite3
 import sys
 
+os.environ["COMMONTRACES_GITLEAKS"] = "off"  # conformance/gitleaks.py is about that
 import generate as g
 from ops import ct
 
@@ -308,6 +309,18 @@ def read(ref):
     return {"harness": harness, "model": model, "title": name, "sts": ct.to_sts(harness, model, msgs, name), "sha": ct.msgs_sha(msgs)}
 
 
+def prep(ref):
+    try:
+        text, red, harness = ct.prep(ref, False)
+    except SystemExit as e:
+        raise ValueError(str(e))
+    head, _, rest = text.partition("\n")
+    head = json.loads(head)
+    head.pop("id")  # it is random
+    taken = [[x["placeholder"], x["value"], x["kind"], x["times"]] for x in red.replaced()]
+    return {"harness": harness, "head": json.dumps(head, ensure_ascii=False), "rows": rest, "taken": taken, "left": sorted({h["line"] for h in ct.scan_secrets(text)})}
+
+
 def main(seed, count):
     r = random.Random(seed)
     for path, make in files(r):
@@ -328,6 +341,12 @@ def main(seed, count):
         found = [[h, tilde(p), None if h in ("cursor-cli", "antigravity") else size, t] for h, p, size, t in ct.discover(sub, with_time=True)]
         out({"op": "discover", "args": [sub], "ok": sorted(found)})
     refs = [p for _, p, _, _ in ct.discover(True, with_time=True)]
+    rows = "\r\n".join(json.dumps(x, ensure_ascii=False) for x in next(make for path, make in files(r) if path.startswith(".claude") and path.endswith("l"))(r))
+    put(r, "other.crlf.jsonl", rows.replace(" ", "\r", 3) + "\r\n")
+    raw = rows.encode().replace(b"e", b"\xe9\xff", 3)
+    (HOME / "other.bytes.jsonl").write_bytes(raw)
+    out({"file": "~/other.bytes.jsonl", "bytes": raw.hex(), "mtime": stamp(r, HOME / "other.bytes.jsonl")})
+    refs += [str(HOME / "other.crlf.jsonl"), str(HOME / "other.bytes.jsonl")]
     for db in sorted((HOME / "other").iterdir()):
         listed = ct.SQLITE[ct.sqlite_harness(str(db))][0](str(db), True)
         out({"op": "listed", "args": [tilde(db)], "ok": [[t, i, str(name), size] for t, i, name, size in listed]})
@@ -336,6 +355,7 @@ def main(seed, count):
         ask("folder", [tilde(ref)], lambda: (lambda f: f and f.replace(str(HOME), "~"))(ct.session_folder(ref)))
         if ct._is_sqlite(ref):
             ask("read", [tilde(ref)], lambda: read(ref))
+        ask("prep", [tilde(ref)], lambda: prep(ref))
     names = ["~/oss", "~", "/home/maren", "/home/maren/", "/home/*/oss", "*tool", "/home/[a-m]*", "/home/[!m]*", "/home/[maren", "/home/maren/../maren/oss", "/", "", ".", "[]x]*", "*", "/home/maren/oss/t??l"]
     for f in ("/home/maren/oss/tool", str(HOME / "oss/x"), "/home/marenx", "/", "x", "]y/z", "/home/[maren/a"):
         for n in names:

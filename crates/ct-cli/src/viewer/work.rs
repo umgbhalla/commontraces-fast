@@ -6,7 +6,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ct_core::view::Event;
+use ct_core::trace::how_big;
+use ct_core::view::{Event, Format};
 use ct_sys::{Matters, matters};
 
 use super::catalog::{Catalog, Stamp};
@@ -15,6 +16,9 @@ use super::keeper::Note;
 use super::search::Query;
 use super::session::{Label, News, Row, Session, Window, label};
 use super::tree::{Change, Want};
+use crate::env::Env;
+use crate::prep::{Pass, prep};
+use crate::sqlite::DbRow;
 
 /// One thing that is shown: where its row starts, and which of the row's events it is.
 pub type Thing = (u64, usize);
@@ -25,6 +29,17 @@ pub enum Ask {
     Open {
         turn: u64,
         name: Arc<str>,
+    },
+    /// Clean a session, and open what comes out.
+    Clean {
+        turn: u64,
+        name: Arc<str>,
+    },
+    /// It has been cleaned, or that failed.
+    Cleaned {
+        turn: u64,
+        name: Arc<str>,
+        made: Result<(Arc<Vec<DbRow>>, Summary), String>,
     },
     Head {
         turn: u64,
@@ -76,6 +91,17 @@ pub enum Ask {
     Indexed(u64, Index),
 }
 
+/// What cleaning a session did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// How many values were taken out.
+    pub replaced: usize,
+    /// How many rows still look as if they had a secret in them.
+    pub left: usize,
+    /// Whether gitleaks read it. Only a person can turn it off: when it fails, nothing is shown.
+    pub gitleaks: bool,
+}
+
 /// What came of it.
 #[derive(Clone, Debug)]
 pub enum Answer {
@@ -85,6 +111,10 @@ pub enum Answer {
         size: u64,
         at_end: bool,
     },
+    /// What the reader is busy with.
+    Busy(String),
+    /// The rows that come next are cleaned ones.
+    Cleaned(Summary),
     /// The same place in what the session is now.
     Again {
         window: Window,
@@ -180,7 +210,7 @@ pub struct Asker {
 
 impl Asker {
     pub fn send(&self, ask: Ask) {
-        if let Ask::Open { turn, .. } = &ask {
+        if let Ask::Open { turn, .. } | Ask::Clean { turn, .. } = &ask {
             self.wanted.store(*turn, Ordering::Relaxed);
         }
         let _ = self.to.send(ask);
@@ -189,11 +219,11 @@ impl Asker {
 
 /// The thread that has the open session.
 #[must_use]
-pub fn reader(to: Sender<Msg>) -> Asker {
+pub fn reader(env: &Env, to: Sender<Msg>) -> Asker {
     let (ask, asked) = channel();
     let asker = Asker { to: ask, wanted: Arc::default() };
-    let me = asker.clone();
-    std::thread::spawn(move || read(&asked, &me, &to));
+    let (me, env) = (asker.clone(), env.clone());
+    std::thread::spawn(move || read(&env, &asked, &me, &to));
     asker
 }
 
@@ -206,7 +236,7 @@ const SETTLED: Duration = Duration::from_millis(100);
 /// While a search goes on, what it finds is given this often.
 const SAY_HITS: Duration = Duration::from_millis(16);
 
-fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
+fn read(env: &Env, asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
     matters(Matters::Now);
     let mut open = Reader { wanted: Arc::clone(&me.wanted), ..Reader::default() };
     let (mut next, mut look_at) = (None, Instant::now() + BACKSTOP);
@@ -224,7 +254,7 @@ fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
         };
         // only the session asked for last matters
         let mut asks: Vec<Ask> = first.into_iter().chain(asked.try_iter()).collect();
-        let last = asks.iter().rposition(|a| matches!(a, Ask::Open { .. })).unwrap_or(0);
+        let last = asks.iter().rposition(|a| matches!(a, Ask::Open { .. } | Ask::Clean { .. })).unwrap_or(0);
         let (mut near, mut look) = (None, Instant::now() >= look_at);
         for a in asks.drain(last..) {
             // after its end has been read, the end may be one without a line end
@@ -239,6 +269,12 @@ fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
                     open.search(turn, search, query, to);
                     continue;
                 }
+                Ask::Clean { turn, name } => {
+                    open.leave();
+                    clean(env.clone(), turn, name, me.clone(), to.clone());
+                    continue;
+                }
+                Ask::Cleaned { turn, name, made } => open.cleaned(turn, &name, made),
                 Ask::Indexed(which, index) => open.indexed(which, index),
                 a => open.answer(a).into_iter().collect(),
             };
@@ -368,11 +404,41 @@ impl Reader {
         answer
     }
 
+    /// Leave the session that is open.
+    fn leave(&mut self) {
+        (self.session, self.failed) = (None, None);
+        self.start_over();
+    }
+
+    /// A session has been cleaned: open what came out, if it is still wanted.
+    fn cleaned(
+        &mut self,
+        turn: u64,
+        name: &str,
+        made: Result<(Arc<Vec<DbRow>>, Summary), String>,
+    ) -> Vec<(u64, Answer)> {
+        if turn != self.wanted.load(Ordering::Relaxed) {
+            return vec![];
+        }
+        let (rows, summary) = match made {
+            Ok(m) => m,
+            Err(why) => return vec![(turn, Answer::Failed(why))],
+        };
+        let s = Session::made(name, rows);
+        let size = s.size;
+        let window = s.tail().map(|window| Answer::Fresh { window, size, at_end: true });
+        self.session = Some((turn, s));
+        self.start_over();
+        vec![(turn, Answer::Cleaned(summary)), (turn, window.unwrap_or_else(|e| unreadable(&e)))]
+    }
+
     pub fn answer(&mut self, ask: Ask) -> Option<(u64, Answer)> {
         let turn = match ask {
             Ask::Open { turn, name } => return Some((turn, self.open(turn, name))),
             Ask::Look => return self.look(),
-            Ask::Near(_) | Ask::Indexed(..) | Ask::Search { .. } => return None,
+            Ask::Near(_) | Ask::Indexed(..) | Ask::Search { .. } | Ask::Clean { .. } | Ask::Cleaned { .. } => {
+                return None;
+            }
             Ask::Head { turn }
             | Ask::Tail { turn }
             | Ask::Before { turn, .. }
@@ -484,7 +550,8 @@ impl Reader {
         self.search.store(search, Ordering::Relaxed);
         self.query.clone_from(&query);
         let Some((q, (_, s))) = query.zip(self.session.as_ref().filter(|s| s.0 == turn)) else { return };
-        let (name, size, file) = (s.name().to_owned(), s.size, s.file());
+        let (size, file) = (s.size, s.file());
+        let rows = if file.is_none() { s.another() } else { Err(String::new()) };
         let (which, mine) = (Arc::clone(&self.which), self.which.load(Ordering::Relaxed));
         let (now, to) = (Arc::clone(&self.search), to.clone());
         std::thread::spawn(move || {
@@ -502,7 +569,7 @@ impl Reader {
             };
             let done = match file {
                 Some((f, format)) => q.in_file(&f, format, 0..size, &stop, &mut give),
-                None => match Session::open(&name) {
+                None => match rows {
                     Ok(s) => s.search_rows(0..size.min(s.size), &q, &stop, &mut give),
                     Err(e) => Err(std::io::Error::other(e)),
                 },
@@ -551,6 +618,46 @@ impl Reader {
         }
         out
     }
+}
+
+/// A session in a larger file isn't cleaned here: it takes some eight times its size in memory, and a trace can be
+/// 25 MB at most.
+const MOST_CLEANED: u64 = 256 * 1024 * 1024;
+
+/// Clean a session on a thread of its own. When not all of the cleaning could be done, what comes back is why, and
+/// none of the text.
+fn clean(env: Env, turn: u64, name: Arc<str>, me: Asker, to: Sender<Msg>) {
+    static ONE: Mutex<()> = Mutex::new(());
+    std::thread::spawn(move || {
+        matters(Matters::Later);
+        let left = || me.wanted.load(Ordering::Relaxed) != turn;
+        // one at a time: what is passed by isn't cleaned
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        if left() {
+            return;
+        }
+        let mut say = |what: &str| {
+            let _ = to.send(Msg::Read(turn, Answer::Busy(what.into())));
+        };
+        let size = std::fs::metadata(&*name).map_or(0, |m| m.len());
+        let made = if size > MOST_CLEANED {
+            Err(format!("it is {}, and at most {} is cleaned to be looked at", how_big(size), how_big(MOST_CLEANED)))
+        } else {
+            prep(&env, &name, true, &mut say)
+        };
+        let made = made.and_then(|c| {
+            let gitleaks = match c.gitleaks {
+                Pass::Failed(why) => return Err(why),
+                Pass::Ran(_) => true,
+                Pass::Off => false,
+            };
+            let row = |l: &str| DbRow { format: Format::Pi, role: String::new(), data: l.into() };
+            let rows: Vec<DbRow> = c.text.lines().map(row).collect();
+            Ok((rows.into(), Summary { replaced: c.red.replaced().len(), left: c.left.len(), gitleaks }))
+        });
+        let made = made.map_err(|why| format!("It can't be shown cleaned: {why}. c shows it as it was written."));
+        me.send(Ask::Cleaned { turn, name, made });
+    });
 }
 
 #[derive(Default)]
@@ -701,7 +808,7 @@ mod tests {
         f.write_all(text.as_bytes()).unwrap();
         f.flush().unwrap();
         let (to, from) = channel();
-        let ask = reader(to);
+        let ask = reader(&Env::default(), to);
         let calls = |ids: &[&str]| Ask::Results {
             turn: 1,
             calls: ids.iter().enumerate().map(|(i, id)| ((0, i), (*id).to_owned())).collect(),

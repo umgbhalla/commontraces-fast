@@ -52,6 +52,10 @@ struct Viewer {
 
 impl Viewer {
     fn start(home: &Path, columns: u16, rows: u16) -> Viewer {
+        Viewer::with(home, columns, rows, &[])
+    }
+
+    fn with(home: &Path, columns: u16, rows: u16, vars: &[(&str, &str)]) -> Viewer {
         let size = Winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
         let pty = rustix_openpty::openpty(None, Some(&size)).unwrap();
         let end = || Stdio::from(pty.user.try_clone().unwrap());
@@ -60,6 +64,8 @@ impl Viewer {
             .env("HOME", home)
             .env("TZ", "UTC")
             .env("TERM", "xterm-256color")
+            .env("COMMONTRACES_OFFLINE", "1")
+            .envs(vars.iter().copied())
             .current_dir(home)
             .stdin(end())
             .stdout(end())
@@ -650,5 +656,70 @@ fn a_live_database() {
     v.keys("G");
     v.has("and one more");
     v.keys("\x1bqq");
+    v.ends();
+}
+
+/// A program that stands in for gitleaks.
+#[cfg(unix)]
+fn stand_in(home: &Path, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// The cleaned view shows what cleaning made, says that it is that, and shows nothing when gitleaks didn't read it.
+#[cfg(unix)]
+#[test]
+fn the_cleaned_view() {
+    let home = tempfile::tempdir().unwrap();
+    let key = concat!("sk-ant-", "api03-Zk3v9QmT7xLw2RbN8cYd5HfJ1gPs6UaE");
+    let text = user("write to ann.lee@corp-mail.io please", "/w/x")
+        + &assistant(&format!("{{\"type\":\"text\",\"text\":\"with {key} as the key\"}}"));
+    put(home.path(), "a.jsonl", &text, 0);
+    let works = stand_in(home.path(), "works", "cat > /dev/null; sleep 0.3; echo '[]'");
+    let fails = stand_in(home.path(), "fails", "cat > /dev/null; echo broken >&2; exit 3");
+
+    let mut v = Viewer::with(home.path(), 140, 30, &[("COMMONTRACES_GITLEAKS", &works)]);
+    v.has(key);
+    v.keys("c");
+    let s = v.has("cleaning this session");
+    assert!(!s.contains(key) && s.contains("raw, on this Mac") | s.contains("raw, on this machine"), "{s}");
+    let s = v.has("list raw, session cleaned");
+    assert!(s.contains("2 values taken out, names not looked for") && s.contains("[EMAIL_1]"), "{s}");
+    assert!(!s.contains(key) && !s.contains("may still have"), "{s}");
+    v.keys("\r/as the KEY\r");
+    v.has("It isn't in this session.");
+    v.keys("/as the key\r");
+    v.has("1 of 1 ");
+    // what is written now isn't in it
+    append(home.path(), "a.jsonl", &user("something new", "/w/x"));
+    v.keys("\x1bc");
+    let s = v.has("something new");
+    assert!(s.contains(key) && !s.contains("session cleaned"), "{s}");
+    v.keys("qq");
+    v.ends();
+
+    let mut v = Viewer::with(home.path(), 90, 24, &[("COMMONTRACES_GITLEAKS", &fails)]);
+    v.has("live");
+    v.keys("c");
+    v.has("Open a session first.");
+    v.keys("\r");
+    v.has(key);
+    v.keys("c");
+    let s = v.has("It can't be shown cleaned: gitleaks stopped with an error: broken.");
+    assert!(!s.contains(key) && !s.contains("EMAIL") && !s.contains("cleaned, on"), "{s}");
+    v.keys("c");
+    v.has(key);
+    v.keys("qq");
+    v.ends();
+
+    let mut v = Viewer::with(home.path(), 90, 24, &[("COMMONTRACES_GITLEAKS", "off")]);
+    v.has("live");
+    v.keys("\rc");
+    let s = v.has("gitleaks is turned off");
+    assert!(s.contains("cleaned, on this") && !s.contains(key), "{s}");
+    v.keys("qq");
     v.ends();
 }

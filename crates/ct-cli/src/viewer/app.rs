@@ -52,7 +52,7 @@ const ABOVE: usize = 2;
 const BELOW: usize = 1;
 const GAP: usize = 2;
 
-const KEYS: [(&str, &str); 18] = [
+const KEYS: [(&str, &str); 19] = [
     ("up down, j k", "move"),
     ("space, b", "a page on, a page back"),
     ("g, G", "to the start, to the end"),
@@ -61,6 +61,7 @@ const KEYS: [(&str, &str); 18] = [
     ("/", "reader: look for words in the whole session. each text is looked through by itself"),
     ("n, N", "reader: on to the next place with them, back to the one before"),
     ("[, ]", "reader: back to what you said before this, on to what you said next"),
+    ("c", "reader: the session as it would be shared, with what is private taken out, and back"),
     ("f", "reader: stay at the end as more is said, or stop"),
     ("tab", "to the list, to the reader"),
     ("/", "list: filter by agent, folder and title. every word has to be there"),
@@ -70,12 +71,8 @@ const KEYS: [(&str, &str); 18] = [
     ("mouse", "the wheel scrolls, a click picks. hold shift or option to select text"),
     ("?", "these keys"),
     ("", ""),
-    ("", "Everything here is as the agents wrote it: nothing has been taken out. It stays on this machine."),
+    ("", "All but the cleaned view is as the agents wrote it: nothing has been taken out. It stays on this machine."),
 ];
-
-fn privacy() -> &'static str {
-    if cfg!(target_os = "macos") { "raw, on this Mac" } else { "raw, on this machine" }
-}
 
 impl App {
     #[must_use]
@@ -104,6 +101,18 @@ impl App {
     #[must_use]
     pub fn is_checked(&self) -> bool {
         self.checked
+    }
+
+    /// What stands over sessions, so that nobody takes one for clean that isn't.
+    fn privacy(&self) -> &'static str {
+        let mac = cfg!(target_os = "macos");
+        match self.pane.cleaned() {
+            Some(_) if self.wide() => "list raw, session cleaned",
+            Some(_) if self.focus == Focus::Reader && mac => "cleaned, on this Mac",
+            Some(_) if self.focus == Focus::Reader => "cleaned, on this machine",
+            _ if mac => "raw, on this Mac",
+            _ => "raw, on this machine",
+        }
     }
 
     /// Whether the list is on the screen.
@@ -292,7 +301,11 @@ impl App {
             KeyCode::Char('/') if reader => self.words = Some(String::new()),
             KeyCode::Char(c @ ('n' | 'N')) if reader => self.pane.next_hit(c == 'n'),
             KeyCode::Char('f') => self.pane.follow(),
-            KeyCode::Char('c') => self.not_yet("The cleaned view"),
+            KeyCode::Char('c') if reader || self.wide() => {
+                self.open_picked(); // it may have been picked by the key just before
+                self.pane.clean();
+            }
+            KeyCode::Char('c') => self.note = Some("Open a session first. c then shows it cleaned.".into()),
             KeyCode::Char(c @ ('[' | ']')) => self.pane.mine(c == ']'),
             KeyCode::Down | KeyCode::Char('j') if reader => self.pane.step(true),
             KeyCode::Up | KeyCode::Char('k') if reader => self.pane.step(false),
@@ -322,10 +335,7 @@ impl App {
             self.pane.close();
         }
         self.focus = Focus::Reader;
-    }
-
-    fn not_yet(&mut self, what: &str) {
-        self.note = Some(format!("{what} isn't here yet."));
+        self.open_picked(); // the next key is for it
     }
 
     /// The screen as it is now. now is in Unix seconds.
@@ -340,7 +350,7 @@ impl App {
             return f;
         }
         // The label comes first: what is beside it gives way.
-        let label = privacy();
+        let label = self.privacy();
         let label_at = columns.saturating_sub(label.len() + 1);
         f.put(0, 0, label_at, self.header().cut(label_at.saturating_sub(2)).line(0, self.colour));
         f.put(0, label_at, columns - label_at, Text::of(Style::BOLD, label).line(label_at, self.colour));
@@ -412,6 +422,7 @@ impl App {
             _ if self.help => " any key closes this",
             Focus::List if self.typing => " type to filter   enter keeps it   esc clears it",
             Focus::List => " enter opens   / filters   ? keys   q quits",
+            Focus::Reader if self.pane.cleaned().is_some() => " c shows it raw   ? keys",
             Focus::Reader => " enter opens a line   g G ends   ? keys   q back",
         };
         let mut t = Text::of(Style::DIM, keys);
@@ -422,6 +433,16 @@ impl App {
             t.add(Style::DIM, if more { ", counting" } else { "" }).add(Style::DIM, "   n N next, back   esc ends it");
         }
         let reader_shown = self.wide() || self.focus == Focus::Reader;
+        if let Some(s) = self.pane.cleaned().filter(|_| reader_shown && !self.help) {
+            // what is wrong comes first, where it isn't cut
+            t.add(Style::BAD, if s.gitleaks { "" } else { "   gitleaks is turned off" });
+            let rows = if s.left == 1 { "row" } else { "rows" };
+            if s.left > 0 {
+                t.add(Style::BAD, &format!("   {} {rows} may still have a secret", commas(s.left as u64)));
+            }
+            let values = if s.replaced == 1 { "value" } else { "values" };
+            t.add(Style::DIM, &format!("   {} {values} taken out, names not looked for", commas(s.replaced as u64)));
+        }
         if let Some(p) = self.pane.percent().filter(|_| reader_shown && !self.help) {
             t.add(Style::DIM, &format!("   {p}%"));
             if self.pane.count() > 0 {
@@ -431,7 +452,7 @@ impl App {
                 t.add(Style::BAD, "   its file is gone");
             } else if self.pane.new_below() > 0 {
                 t.add(Style::ACCENT, &format!("   {} new below", commas(self.pane.new_below() as u64)));
-            } else if self.pane.follows() {
+            } else if self.pane.follows() && self.pane.cleaned().is_none() {
                 t.add(Style::DIM, "   following");
             }
         }

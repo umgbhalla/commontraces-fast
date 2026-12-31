@@ -1,8 +1,8 @@
 //! The list of every session on this machine, and the reader beside it. The design is docs/ct-viewer.md.
 //!
 //! The screen's thread owns all state and reads no files: it waits on one channel, takes all that is there, and
-//! draws once. Nothing here writes to a session or its folder: the only file written is the catalog, in ct's own
-//! cache folder.
+//! draws once. Nothing here writes to a session or its folder: the only files written are the catalog and
+//! gitleaks, in ct's own cache folder.
 
 pub mod app;
 pub mod bench;
@@ -75,7 +75,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     ct_sys::matters(ct_sys::Matters::Now);
     let (to, from) = channel();
     let (keeper, labels) = keeper::start(env, to.clone());
-    let ask = work::reader(to.clone());
+    let ask = work::reader(env, to.clone());
     let watch = watch::Watch::start(keeper.clone(), ask.clone());
     let _ = keeper.send(Note::Watch(Arc::clone(&watch)));
     signals(to.clone())?;

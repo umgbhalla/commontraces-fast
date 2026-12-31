@@ -10,11 +10,13 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 | Reading Cursor, Cursor's cli, OpenCode, Goose and Antigravity | crates/ct-cli/src/sqlite.rs | conformance/tests/machine.rs |
 | The gitleaks pass, and checking its release archive | crates/ct-gitleaks | conformance/tests/gitleaks.rs with the real gitleaks 8.30.1, crates/ct-gitleaks/tests/stand_in.rs for every way it can fail |
 | Row parsers for the reader, one per agent | crates/ct-core/src/view.rs, scan.rs | conformance/tests/view.rs: against the converters |
-| The viewer, stages 1 to 3 of docs/ct-viewer.md: `ct` lists every session and reads any of them | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; unit tests beside the code |
+| Cleaning a session: conversion, the rules, gitleaks and fetching it. Not the privacy model | crates/ct-cli: prep, gitleaks | conformance/tests/machine.rs, on every made-up file and database, with gitleaks off; the gitleaks pass has its own test above |
+| The viewer, stages 1 to 4 of docs/ct-viewer.md: `ct` lists every session, reads and searches any of them, and shows one cleaned | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; unit tests beside the code |
 
 ## Not there yet
-- The viewer's stages 4 and 5: searching in a session and in all of them, databases read by page, the cleaned view, the bench command's bytes and memory, scroll regions.
-- `ct list`, cleaning a file from the command line, fetching gitleaks, the privacy model, and every other command. `ct` without a command is the viewer, and the only thing it does.
+- The viewer's stage 5: searching in all sessions, the bench command's bytes and memory, scroll regions.
+- Linux is only checked by the compiler, for aarch64. No test has run there.
+- `ct list`, cleaning a file from the command line, the privacy model, and every other command. `ct` without a command is the viewer, and the only thing it does.
 - The test that a fake original install stays byte-identical for every command.
 
 ## Running the tests
@@ -28,7 +30,14 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 - After the Mac wakes, the list is right within the 2 s of the next check. Nothing tells ct of the wake itself.
 - Results are tied to calls by id for Claude Code, Codex, pi, Copilot, OpenAI-style and Cline-style files, and for databases. For the other formats a call without a result beside it says nothing about it.
 - kqueue and thread priorities need unsafe code. It is in a crate of its own, ct-sys, and the rest of the workspace still forbids it.
-- Following a session in a database reads all of it again when the database changes, until stage 4.
+- A session in a database is read a row at a time by key, for OpenCode, Goose and Cursor. Cursor's cli and Antigravity keep theirs in one small database each, which is read whole.
+- When a database changes, the keys of the open session are listed again. In a session of 100,000 rows that is most of the time a change takes to show.
+- A database's log is written before the commit in it can be seen. One that was written to in the last quarter of a second is looked at again, or the last change could be missed.
+- A search looks at each text by itself: words that run from one message into the next aren't found. A capital letter in the words makes capitals matter.
+- The cleaned view is a copy made when c is pressed, and doesn't follow the session. It says how many values were taken out, that names weren't looked for (the privacy model isn't in ct yet), and how many rows may still have a secret. If gitleaks can't run, it says why and shows none of the text. With COMMONTRACES_GITLEAKS=off it shows the text and says in red that gitleaks is off.
+- The first cleaning fetches gitleaks, 8 MB from github.com, unless COMMONTRACES_OFFLINE is set. It is checked against its hash and kept in ct's cache folder.
+- A session in a file over 256 MB isn't cleaned for the view. It would take some eight times that in memory, and a trace can be 25 MB.
+- On Linux, when the system has no more inotify watches to give, the check every 2 s for the list and every second for the open session does the work.
 - A catalog over 16 MB is read, not mapped: mapping a file needs unsafe code, which this workspace forbids. That is about 45,000 sessions.
 - A session whose file has only grown keeps its title on the screen while the title is read again. Without that, the row of a running session would flicker.
 
@@ -67,6 +76,28 @@ The viewer, on a pty of 120x40, from a key to the last byte of the screen that a
 | The index of the 1 GB session: every row's start, and where results are | 24 ms | 37 ms |
 | Start to the row count of the 1 GB session, of which 100 ms is waiting for the selection to settle (once) | 160 ms | |
 | Processor use with nothing happening, 13,002 sessions checked every 2 s | 2 to 5% of one core | |
+
+| Viewer, stage 4, a pty of 150x45 | Median | Worst |
+|---|---|---|
+| Search in the 1 GB session for words that are only at its start, to that place on the screen | 20 ms | 20 ms |
+| The same for words that aren't in it: all of it looked through | 27 ms | 28 ms |
+| The same for a common word: the nearest place | 1.7 ms | 1.7 ms |
+| OpenCode session of 100,000 rows, 189 MB: start to its end on the screen (once) | 52 ms | |
+| Its start and end, g and G | 0.8 ms | 0.9 ms |
+| Search through all of it (once) | 230 ms | |
+| A row of it that changes in place, to the screen | 129 ms | 283 ms |
+| The same in a session of 5,000 rows | 14 ms | 20 ms |
+| Memory after that: the 1 GB file, and the database of 189 MB | 98 MB, 334 MB | |
+
+| Cleaning a Claude Code session, with gitleaks (once each) | Rust, from c to the screen | Python, prep() alone |
+|---|---|---|
+| 1 MB | 0.25 s | 0.42 s |
+| 10 MB | 0.60 s | 4.0 s |
+| 50 MB | 1.8 s, 432 MB of memory | 20 s |
+
+Both took out the same number of values: 34, 356 and 1,782.
+
+On the test laptop, with some thousands of real sessions, after stage 3: first screen with everything checked 36 ms; without a catalog 32 ms, live at 69 ms, all titles at 454 ms. Moving one down shows the preview in 2.4 ms median, 23 ms worst. Every live change showed in under 15 ms. 1.5% of a core when idle.
 
 What made a first run slow: to tell which sessions of OpenCode and Goose are empty, the Python measures every message in their databases, and so did ct. On the 1.3 GB database that took 456 ms with the file cached. The viewer asks for one row of each session and takes its title and folder in the same question: 16 ms. `ct bench` prints the time each source takes on a machine.
 

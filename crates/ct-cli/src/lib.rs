@@ -5,6 +5,8 @@
 pub mod config;
 pub mod env;
 pub mod folders;
+pub mod gitleaks;
+pub mod prep;
 pub mod sources;
 pub mod sqlite;
 pub mod viewer;

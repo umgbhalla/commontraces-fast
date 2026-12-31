@@ -8,9 +8,11 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use ct_cli::env::Env;
+use ct_cli::prep::prep;
 use ct_cli::viewer::tree::{Found, Tree};
 use ct_cli::{folders, sources, sqlite};
 use ct_core::json::{self, Value};
+use ct_core::rules::Kind;
 use ct_core::{convert, dict, pictures, trace};
 
 fn make(home: &str, line: &Value) {
@@ -99,6 +101,21 @@ fn answer(env: &Env, op: &str, args: &[Value]) -> Result<Value, String> {
         }
         "folder" => sources::session_folder(&path(0)).map(|f| tilde(&f)).into(),
         "read" => read(&path(0))?,
+        "prep" => {
+            let c = prep(env, &path(0), true, &mut |_| {})?;
+            let (head, rows) = c.text.split_once('\n').unwrap();
+            let Ok(Value::Dict(mut head)) = json::loads(head) else { panic!("{head}") };
+            assert!(head.shift_remove("id").is_some_and(|id| id.as_str().unwrap().len() == 16));
+            let taken = c.red.replaced().map(|r| {
+                let kind = if r.kind == Kind::Secret { "secret" } else { "pii" };
+                let row = [r.placeholder.as_str(), &r.value, kind].map(Value::from).into_iter();
+                Value::List(row.chain([(r.times as i64).into()]).collect())
+            });
+            let taken: Vec<Value> = taken.collect();
+            let left: Vec<Value> = c.left.iter().map(|n| (*n as i64).into()).collect();
+            let head = json::dumps_plain(&Value::Dict(head));
+            dict! { "harness" => c.harness, "head" => head, "rows" => rows, "taken" => taken, "left" => left }.into()
+        }
         "folder_matches" => folders::folder_matches(env, &path(0), text(1)).into(),
         "agent_matches" => {
             let all = [
@@ -141,7 +158,7 @@ fn same(a: &Value, b: &Value) -> bool {
 fn check(what: &str, lines: &str) {
     let dir = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(dir.path()).unwrap().to_str().unwrap().to_owned();
-    let env = Env::of(&home, &[]);
+    let env = Env::of(&home, &[("COMMONTRACES_GITLEAKS", "off")]);
     let (mut n, mut refused, mut wrong) = (0, 0, Vec::new());
     for line in lines.lines() {
         let case = json::loads(line).unwrap();
@@ -155,7 +172,7 @@ fn check(what: &str, lines: &str) {
         let failed = case.at("err").truthy();
         // Where a damaged database has something else in the place of text, the Python may hand it on as it is.
         // ct refuses the session and says so. In a few places it is the Python that stops, and ct reads on.
-        if op == "read"
+        if (op == "read" || op == "prep")
             && (ours.is_ok() && failed || ours.as_ref().is_err_and(|e| e.contains("isn't laid out the way")))
         {
             refused += 1;

@@ -11,7 +11,7 @@ use ct_core::view::{Event, Kind, main_argument};
 use super::search::Query;
 use super::session::{Row, Trouble, by_harness};
 use super::text::{Style, Text, lines};
-use super::work::{Answer, Ask, Far, Thing};
+use super::work::{Answer, Ask, Far, Summary, Thing};
 
 /// What is known of a call's result when it isn't among the rows that are loaded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +65,16 @@ struct Search {
     at: Option<(Thing, Thing)>,
 }
 
+/// Whether a session is shown as it was written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Version {
+    #[default]
+    Raw,
+    /// It is being cleaned, and this is what is done.
+    Cleaning(String),
+    Cleaned(Summary),
+}
+
 /// A place for rows of text on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Area {
@@ -80,6 +90,7 @@ pub struct Pane {
     pub name: Option<Arc<str>>,
     agent: String,
     pub trouble: Option<String>,
+    version: Version,
     loading: bool,
     entries: VecDeque<Entry>,
     /// The part of the session that entries cover, and all of it.
@@ -139,6 +150,27 @@ impl Pane {
             Pane { searches, area, colour, turn, name: Some(Arc::clone(name)), agent: agent.into(), ..Pane::default() };
         (self.loading, self.stick) = (true, true);
         self.asks.push(Ask::Open { turn, name: Arc::clone(name) });
+    }
+
+    /// Show the session as it would be shared, or as it was written again. Until it is cleaned, nothing of it is shown.
+    pub fn clean(&mut self) {
+        let Some(name) = self.name.clone() else { return };
+        let (raw, agent) = (self.version == Version::Raw, std::mem::take(&mut self.agent));
+        self.open(&name, &agent);
+        if raw {
+            self.asks.pop();
+            self.asks.push(Ask::Clean { turn: self.turn, name });
+            self.version = Version::Cleaning("cleaning this session".into());
+        }
+    }
+
+    /// What cleaning did to what is shown. None when it is shown as it was written.
+    #[must_use]
+    pub fn cleaned(&self) -> Option<&Summary> {
+        match &self.version {
+            Version::Cleaned(s) => Some(s),
+            _ => None,
+        }
     }
 
     pub fn close(&mut self) {
@@ -318,6 +350,14 @@ impl Pane {
         match answer {
             Answer::Failed(why) => {
                 (self.trouble, self.loading) = (Some(why), false);
+                return;
+            }
+            Answer::Busy(what) => {
+                self.version = Version::Cleaning(what);
+                return;
+            }
+            Answer::Cleaned(summary) => {
+                self.version = Version::Cleaned(summary);
                 return;
             }
             Answer::Fresh { window, size, at_end } => {
@@ -896,6 +936,7 @@ impl Pane {
         match &self.trouble {
             Some(why) => Some(why),
             None if self.name.is_none() => Some("No session is open."),
+            None if let Version::Cleaning(what) = &self.version => Some(what),
             None if self.loading || (self.renewing && self.entries.is_empty()) => Some("reading"),
             None if self.total() > 0 => None,
             None if self.start > 0 || self.end < self.size => Some("reading"),

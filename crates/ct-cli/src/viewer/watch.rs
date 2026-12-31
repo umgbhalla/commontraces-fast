@@ -3,7 +3,9 @@
 //! What is heard is only a reason to look: the check every two seconds finds what isn't heard of.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(target_vendor = "apple")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 

@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use ct_core::scan::Raw;
 use ct_core::view::{Event, Format, Kind};
@@ -54,7 +55,7 @@ pub struct Window {
 
 enum Body {
     File { file: File, format: Format },
-    Rows(Vec<sqlite::DbRow>),
+    Rows(Arc<Vec<sqlite::DbRow>>),
     Paged(Box<sqlite::Paged>),
 }
 
@@ -216,7 +217,7 @@ impl Session {
                 // of a kind that is read whole, or laid out in a way that has no keys
                 let mut rows = Vec::new();
                 harness.rows(at, id, |r| rows.push(r)).map_err(|e| words(&e))?;
-                Body::Rows(rows)
+                Body::Rows(rows.into())
             };
             let unsettled = database.as_ref().is_some_and(is_new);
             return Ok(Session { database, unsettled, ..Session::new(name, body, 0, None) });
@@ -224,6 +225,20 @@ impl Session {
         let file = File::open(at).map_err(|e| words(&e))?;
         let stamp = Stamp::of(&file.metadata().map_err(|e| words(&e))?);
         Self::of_file(name, file, stamp).map_err(|e| words(&e))
+    }
+
+    /// A session's rows that were made here: the cleaned view. There is nothing to follow.
+    #[must_use]
+    pub fn made(name: &str, rows: Arc<Vec<sqlite::DbRow>>) -> Session {
+        Session::new(name, Body::Rows(rows), 0, None)
+    }
+
+    /// Another handle on it, for a thread of its own.
+    pub fn another(&self) -> Result<Session, String> {
+        match &self.body {
+            Body::Rows(rows) => Ok(Session::new(&self.name, Body::Rows(Arc::clone(rows)), 0, None)),
+            _ => Session::open(&self.name),
+        }
     }
 
     fn new(name: &str, body: Body, size: u64, stamp: Option<Stamp>) -> Session {
@@ -259,8 +274,8 @@ impl Session {
             if let Some((format, places)) = Some(&all).filter(|all| whole(all)).and_then(|a| Format::of_document(a)) {
                 let row =
                     |p: std::ops::Range<usize>| sqlite::DbRow { format, role: String::new(), data: all[p].to_vec() };
-                let rows = places.into_iter().map(row).collect();
-                return Ok(Session::new(name, Body::Rows(rows), 0, Some(stamp)));
+                let rows: Vec<_> = places.into_iter().map(row).collect();
+                return Ok(Session::new(name, Body::Rows(rows.into()), 0, Some(stamp)));
             }
         }
         // the end of the last whole line
@@ -415,6 +430,9 @@ impl Session {
 
     /// Look at the file again, and take in what was added to it.
     pub fn follow(&mut self) -> std::io::Result<News> {
+        if self.database.is_none() && self.stamp.is_none() {
+            return Ok(News::Nothing); // made here
+        }
         if let Some(before) = &self.database {
             let path = sqlite::split_ref(&self.name).0;
             let now = database_state(path);
@@ -448,7 +466,7 @@ impl Session {
             let Ok(new) = Session::open(&self.name) else { return Ok(News::Nothing) };
             let news = match (&self.body, &new.body) {
                 (Body::Rows(old), Body::Rows(rows)) if rows == old => News::Nothing,
-                (Body::Rows(old), Body::Rows(rows)) if rows.starts_with(old) => {
+                (Body::Rows(old), Body::Rows(rows)) if rows.starts_with(old.as_slice()) => {
                     let mut things = 0;
                     for n in self.size..new.size {
                         things += shown(&new.numbered(n, 1)?);
