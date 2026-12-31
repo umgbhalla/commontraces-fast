@@ -1,0 +1,38 @@
+======== 80 columns, closed
+  tool      tracker create_issue  title: Gate opens late  team: Atlas  l…   1.4s
+
+✗ tool      Notebook                                                      failed
+            no kernel
+            start one first
+
+  tool      browser screenshot  tab: 4
+            picture  image/jpeg  in the record
+
+======== 80 columns, open
+  tool      tracker create_issue                                            1.4s
+            title: Gate opens late
+            team: Atlas
+            labels:
+              - bug
+              - gate
+            body:
+              It opens.
+              It shouldn't.
+            links:
+              - url: https://example.org/1
+                kind: log
+            draft: false
+            due: null
+    result  id: ORB-12
+            url: https://example.org/ORB-12
+            history: []
+            count: 3
+
+✗ tool      Notebook                                                      failed
+    result  no kernel
+            start one first
+
+  tool      browser screenshot
+            tab: 4
+            picture  image/jpeg  in the record
+

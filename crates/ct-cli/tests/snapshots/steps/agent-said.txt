@@ -1,0 +1,224 @@
+======== 80 columns, closed
+  said      The test fails because of one line in src/gate.rs:41: it asks how
+            old the lease is, and not whether it has ended. See the lease rules
+            (https://example.org/leases) or https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three other places use it
+                 and none of them knows when its lease will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ───────────────────────────────────────
+            fresh         opens   opens
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            late          opens    shut  the age was counted from the last
+                                         renewal, not from the start of the
+                                         lease
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+
+======== 80 columns, open
+  said      The test fails because of one line in src/gate.rs:41: it asks how
+            old the lease is, and not whether it has ended. See the lease rules
+            (https://example.org/leases) or https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three other places use it
+                 and none of them knows when its lease will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ───────────────────────────────────────
+            fresh         opens   opens
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            late          opens    shut  the age was counted from the last
+                                         renewal, not from the start of the
+                                         lease
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+
+======== 60 columns, closed
+  said      The test fails because of one line in
+            src/gate.rs:41: it asks how old the lease is,
+            and not whether it has ended. See the lease
+            rules (https://example.org/leases) or
+            https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three
+                 other places use it and none of them knows
+                 when its lease will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't
+              part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ───────────────────
+            fresh         opens   opens
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            late          opens    shut  the age was counted
+                                         from the last
+                                         renewal, not from
+                                         the start of the
+                                         lease
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+
+======== 60 columns, open
+  said      The test fails because of one line in
+            src/gate.rs:41: it asks how old the lease is,
+            and not whether it has ended. See the lease
+            rules (https://example.org/leases) or
+            https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three
+                 other places use it and none of them knows
+                 when its lease will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't
+              part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ───────────────────
+            fresh         opens   opens
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            late          opens    shut  the age was counted
+                                         from the last
+                                         renewal, not from
+                                         the start of the
+                                         lease
+            ┄┄┄┄┄┄┄┄┄┄┄┄  ┄┄┄┄┄┄  ┄┄┄┄┄  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+
+======== 120 columns, closed
+  said      The test fails because of one line in src/gate.rs:41: it asks how old the lease is, and not whether
+            it has ended. See the lease rules (https://example.org/leases) or https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three other places use it and none of them knows when its lease
+                 will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ──────────────────────────────────────────────────────────────────────────
+            fresh         opens   opens
+            late          opens    shut  the age was counted from the last renewal, not from the start of the lease
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+
+======== 120 columns, open
+  said      The test fails because of one line in src/gate.rs:41: it asks how old the lease is, and not whether
+            it has ended. See the lease rules (https://example.org/leases) or https://example.org/clock.
+
+            What I'd change
+
+            1. Ask the lease itself: lease.expired(now).
+            2. Let the pass end with the lease:
+               • Pass::until is new
+               • the old constructor stays, because three other places use it and none of them knows when its lease
+                 will end
+            3. Take the sleep out of the test
+
+              fn expired(&self, now: Instant) -> bool {
+                  now >= self.end // not >: the end isn't part of it
+              }
+
+            Case          Before  After  Why
+            ────────────  ──────  ─────  ──────────────────────────────────────────────────────────────────────────
+            fresh         opens   opens
+            late          opens    shut  the age was counted from the last renewal, not from the start of the lease
+            never leased  panics   shut  None is no lease
+
+            │ A lease that ends now has ended.
+
+            [x] found the reason
+            [ ] fix it
+                First line of a last word,
+                and a second one on its own.
+
+¦ said      Done: the gate asks the lease now.
+

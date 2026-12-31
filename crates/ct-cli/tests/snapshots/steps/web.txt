@@ -1,0 +1,14 @@
+======== 80 columns, closed
+  web       how long should a lease be                          2 results   2.3s
+
+======== 80 columns, open
+  web       how long should a lease be                          2 results   2.3s
+            Leases, explained
+            https://example.org/leases
+            A lease is a lock that ends by itself. Choose it longer than the
+            longest pause.
+
+            https://example.org/clock
+
+            Longer than the longest pause of the one who holds it.
+

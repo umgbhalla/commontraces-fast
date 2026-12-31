@@ -1,0 +1,656 @@
+======== 80 columns, closed
+  edited    src/gate.rs                                                    +3 -4
+     40  40            // an old lease opens nothing
+     41      -         if lease.age() > MAX {
+         41  +         if lease.expired(now) {
+     42  42                return Err(Shut::Expired);
+     43  43            }
+     44      -         Ok(Pass::new(who))
+         44  +         let pass = Pass::new(who).until(lease.end());
+         45  +         Ok(pass)
+     45  46        }
+            ⋯
+    121 122        fn shut_when_late() {
+    122      -         // the clock can't be moved in here
+             … 1 more changed line
+
+  created   web/lease.ts                                                     +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+         … 18 more changed lines
+
+  edited    src/pass.rs                                                    +1 -1
+      3      -     end: Option<Instant>,
+          3  +     end: Instant,
+      4   4        who: Name,
+
+  deleted   src/old.rs                                                        -2
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                                                   +1 -1
+  edited    src/part2.rs                                                   +1 -1
+  edited    src/part3.rs                                                   +1 -1
+  edited    src/part4.rs                                                   +1 -1
+  edited    src/part5.rs                                                   +1 -1
+  edited    src/part6.rs                                                   +1 -1
+  edited    src/part7.rs                                                   +1 -1
+  edited    src/part8.rs                                                   +1 -1
+  edited    src/part9.rs                                                   +1 -1
+  edited    src/part10.rs                                                  +1 -1
+  edited    src/part11.rs                                                  +1 -1
+  edited    src/part12.rs                                                  +1 -1
+            … 8 more files  +8 -8
+
+  edited    notes.txt                                                      +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                                                   failed
+            The text to replace isn't in the file.
+
+======== 80 columns, open
+  edited    src/gate.rs                                                    +3 -4
+     36  36        /// Opens when the lease is still good.
+     37  37        pub fn open(&self, now: Instant) -> Result<Pass, Shut> {
+     38  38            let lease = self.lease.read();
+     39  39            let who = lease.owner();
+     40  40            // an old lease opens nothing
+     41      -         if lease.age() > MAX {
+         41  +         if lease.expired(now) {
+     42  42                return Err(Shut::Expired);
+     43  43            }
+     44      -         Ok(Pass::new(who))
+         44  +         let pass = Pass::new(who).until(lease.end());
+         45  +         Ok(pass)
+     45  46        }
+     46  47
+     47  48        fn close(&mut self) {
+            ⋯
+    120 121        #[test]
+    121 122        fn shut_when_late() {
+    122      -         // the clock can't be moved in here
+    123      -         std::thread::sleep(MAX);
+    124 123            assert!(gate().open(later()).is_err());
+    125 124        }
+
+  created   web/lease.ts                                                     +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+     13  + export const part12 = "12";
+     14  + export const part13 = "13";
+     15  + export const part14 = "14";
+     16  + export const part15 = "15";
+     17  + export const part16 = "16";
+     18  + export const part17 = "17";
+     19  + export const part18 = "18";
+     20  + export const part19 = "19";
+     21  + export const part20 = "20";
+     22  + export const part21 = "21";
+     23  + export const part22 = "22";
+     24  + export const part23 = "23";
+     25  + export const part24 = "24";
+     26  + export const part25 = "25";
+     27  + export const part26 = "26";
+     28  + export const part27 = "27";
+     29  + export const part28 = "28";
+     30  + export const part29 = "29";
+
+  edited    src/pass.rs                                                    +1 -1
+      3      -     end: Option<Instant>,
+          3  +     end: Instant,
+      4   4        who: Name,
+
+  deleted   src/old.rs                                                        -2
+      1  - //! Not used.
+      2  - mod x;
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part2.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part3.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part4.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part5.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part6.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part7.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part8.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part9.rs                                                   +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part10.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part11.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part12.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part13.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part14.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part15.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part16.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part17.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part18.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part19.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part20.rs                                                  +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    notes.txt                                                      +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                                                   failed
+            The text to replace isn't in the file.
+
+======== 60 columns, closed
+  edited    src/gate.rs                                +3 -4
+     40            // an old lease opens nothing
+     41  -         if lease.age() > MAX {
+     41  +         if lease.expired(now) {
+     42                return Err(Shut::Expired);
+     43            }
+     44  -         Ok(Pass::new(who))
+     44  +         let pass = Pass::new(who).until(lease.en…
+     45  +         Ok(pass)
+     46        }
+        ⋯
+    122        fn shut_when_late() {
+    122  -         // the clock can't be moved in here
+         … 1 more changed line
+
+  created   web/lease.ts                                 +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+         … 18 more changed lines
+
+  edited    src/pass.rs                                +1 -1
+      3  -     end: Option<Instant>,
+      3  +     end: Instant,
+      4        who: Name,
+
+  deleted   src/old.rs                                    -2
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                               +1 -1
+  edited    src/part2.rs                               +1 -1
+  edited    src/part3.rs                               +1 -1
+  edited    src/part4.rs                               +1 -1
+  edited    src/part5.rs                               +1 -1
+  edited    src/part6.rs                               +1 -1
+  edited    src/part7.rs                               +1 -1
+  edited    src/part8.rs                               +1 -1
+  edited    src/part9.rs                               +1 -1
+  edited    src/part10.rs                              +1 -1
+  edited    src/part11.rs                              +1 -1
+  edited    src/part12.rs                              +1 -1
+            … 8 more files  +8 -8
+
+  edited    notes.txt                                  +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                               failed
+            The text to replace isn't in the file.
+
+======== 60 columns, open
+  edited    src/gate.rs                                +3 -4
+     36        /// Opens when the lease is still good.
+     37        pub fn open(&self, now: Instant) ->
+           Result<Pass, Shut> {
+     38            let lease = self.lease.read();
+     39            let who = lease.owner();
+     40            // an old lease opens nothing
+     41  -         if lease.age() > MAX {
+     41  +         if lease.expired(now) {
+     42                return Err(Shut::Expired);
+     43            }
+     44  -         Ok(Pass::new(who))
+     44  +         let pass =
+           Pass::new(who).until(lease.end());
+     45  +         Ok(pass)
+     46        }
+     47
+     48        fn close(&mut self) {
+        ⋯
+    121        #[test]
+    122        fn shut_when_late() {
+    122  -         // the clock can't be moved in here
+    123  -         std::thread::sleep(MAX);
+    123            assert!(gate().open(later()).is_err());
+    124        }
+
+  created   web/lease.ts                                 +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+     13  + export const part12 = "12";
+     14  + export const part13 = "13";
+     15  + export const part14 = "14";
+     16  + export const part15 = "15";
+     17  + export const part16 = "16";
+     18  + export const part17 = "17";
+     19  + export const part18 = "18";
+     20  + export const part19 = "19";
+     21  + export const part20 = "20";
+     22  + export const part21 = "21";
+     23  + export const part22 = "22";
+     24  + export const part23 = "23";
+     25  + export const part24 = "24";
+     26  + export const part25 = "25";
+     27  + export const part26 = "26";
+     28  + export const part27 = "27";
+     29  + export const part28 = "28";
+     30  + export const part29 = "29";
+
+  edited    src/pass.rs                                +1 -1
+      3  -     end: Option<Instant>,
+      3  +     end: Instant,
+      4        who: Name,
+
+  deleted   src/old.rs                                    -2
+      1  - //! Not used.
+      2  - mod x;
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part2.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part3.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part4.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part5.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part6.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part7.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part8.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part9.rs                               +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part10.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part11.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part12.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part13.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part14.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part15.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part16.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part17.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part18.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part19.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    src/part20.rs                              +1 -1
+      1  - use old;
+      1  + use new;
+
+  edited    notes.txt                                  +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                               failed
+            The text to replace isn't in the file.
+
+======== 120 columns, closed
+  edited    src/gate.rs                                                                                            +3 -4
+     40  40            // an old lease opens nothing
+     41      -         if lease.age() > MAX {
+         41  +         if lease.expired(now) {
+     42  42                return Err(Shut::Expired);
+     43  43            }
+     44      -         Ok(Pass::new(who))
+         44  +         let pass = Pass::new(who).until(lease.end());
+         45  +         Ok(pass)
+     45  46        }
+            ⋯
+    121 122        fn shut_when_late() {
+    122      -         // the clock can't be moved in here
+             … 1 more changed line
+
+  created   web/lease.ts                                                                                             +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+         … 18 more changed lines
+
+  edited    src/pass.rs                                                                                            +1 -1
+      3      -     end: Option<Instant>,
+          3  +     end: Instant,
+      4   4        who: Name,
+
+  deleted   src/old.rs                                                                                                -2
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                                                                                           +1 -1
+  edited    src/part2.rs                                                                                           +1 -1
+  edited    src/part3.rs                                                                                           +1 -1
+  edited    src/part4.rs                                                                                           +1 -1
+  edited    src/part5.rs                                                                                           +1 -1
+  edited    src/part6.rs                                                                                           +1 -1
+  edited    src/part7.rs                                                                                           +1 -1
+  edited    src/part8.rs                                                                                           +1 -1
+  edited    src/part9.rs                                                                                           +1 -1
+  edited    src/part10.rs                                                                                          +1 -1
+  edited    src/part11.rs                                                                                          +1 -1
+  edited    src/part12.rs                                                                                          +1 -1
+            … 8 more files  +8 -8
+
+  edited    notes.txt                                                                                              +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                                                                                           failed
+            The text to replace isn't in the file.
+
+======== 120 columns, open
+  edited    src/gate.rs                                                                                            +3 -4
+     36  36        /// Opens when the lease is still good.
+     37  37        pub fn open(&self, now: Instant) -> Result<Pass, Shut> {
+     38  38            let lease = self.lease.read();
+     39  39            let who = lease.owner();
+     40  40            // an old lease opens nothing
+     41      -         if lease.age() > MAX {
+         41  +         if lease.expired(now) {
+     42  42                return Err(Shut::Expired);
+     43  43            }
+     44      -         Ok(Pass::new(who))
+         44  +         let pass = Pass::new(who).until(lease.end());
+         45  +         Ok(pass)
+     45  46        }
+     46  47
+     47  48        fn close(&mut self) {
+            ⋯
+    120 121        #[test]
+    121 122        fn shut_when_late() {
+    122      -         // the clock can't be moved in here
+    123      -         std::thread::sleep(MAX);
+    124 123            assert!(gate().open(later()).is_err());
+    125 124        }
+
+  created   web/lease.ts                                                                                             +30
+      1  + export type Lease = { end: number };
+      2  + export const part1 = "1";
+      3  + export const part2 = "2";
+      4  + export const part3 = "3";
+      5  + export const part4 = "4";
+      6  + export const part5 = "5";
+      7  + export const part6 = "6";
+      8  + export const part7 = "7";
+      9  + export const part8 = "8";
+     10  + export const part9 = "9";
+     11  + export const part10 = "10";
+     12  + export const part11 = "11";
+     13  + export const part12 = "12";
+     14  + export const part13 = "13";
+     15  + export const part14 = "14";
+     16  + export const part15 = "15";
+     17  + export const part16 = "16";
+     18  + export const part17 = "17";
+     19  + export const part18 = "18";
+     20  + export const part19 = "19";
+     21  + export const part20 = "20";
+     22  + export const part21 = "21";
+     23  + export const part22 = "22";
+     24  + export const part23 = "23";
+     25  + export const part24 = "24";
+     26  + export const part25 = "25";
+     27  + export const part26 = "26";
+     28  + export const part27 = "27";
+     29  + export const part28 = "28";
+     30  + export const part29 = "29";
+
+  edited    src/pass.rs                                                                                            +1 -1
+      3      -     end: Option<Instant>,
+          3  +     end: Instant,
+      4   4        who: Name,
+
+  deleted   src/old.rs                                                                                                -2
+      1  - //! Not used.
+      2  - mod x;
+
+  moved     LEASES.md to docs/leases.md
+
+  edited    src/part1.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part2.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part3.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part4.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part5.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part6.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part7.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part8.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part9.rs                                                                                           +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part10.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part11.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part12.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part13.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part14.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part15.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part16.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part17.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part18.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part19.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    src/part20.rs                                                                                          +1 -1
+      1      - use old;
+          1  + use new;
+
+  edited    notes.txt                                                                                              +1 -1
+    - let a = 1;
+    + let a = 2;
+    … there is more of this change than was kept here
+
+✗ edited    src/gate.rs                                                                                           failed
+            The text to replace isn't in the file.
+

@@ -1,0 +1,29 @@
+======== 80 columns, closed
+  asked     What should happen to a pass when its lease ends while the    1m 35s
+            gate is still open?
+            [x] Shut the gate  Whoever is inside is let out first, and nobody e…
+            [ ] Let it be  The next one is asked again
+
+            What is it called?
+            [ ] Pass
+            [ ] Ticket
+            [x] Token, as in the docs
+
+  asked     Go on?                                                     no answer
+            [ ] Yes
+
+======== 80 columns, open
+  asked     What should happen to a pass when its lease ends while the    1m 35s
+            gate is still open?
+            [x] Shut the gate  Whoever is inside is let out first, and
+                nobody else comes in
+            [ ] Let it be  The next one is asked again
+
+            What is it called?
+            [ ] Pass
+            [ ] Ticket
+            [x] Token, as in the docs
+
+  asked     Go on?                                                     no answer
+            [ ] Yes
+

@@ -1,0 +1,45 @@
+======== 80 columns, closed
+  thought   The age is counted from the renewal. So a lease that is renewed oft…
+
+  thought   (the harness kept it to itself)
+
+  context   file changed  src/gate.rs was changed by the person: 41 if lease.ex…
+
+  compacted what came before was summed up  The gate opened late. We found line…
+
+  note      model  opus from here on
+
+✗ note      turn  the usage limit was reached                             failed
+
+  internal  queue-operation
+
+  unknown   hologram  {"type": "hologram", "depth": 3}
+
+======== 80 columns, open
+  thought   The age is counted from the renewal.
+            So a lease that is renewed often never ends.
+
+  thought   (the harness kept it to itself)
+
+  context   file changed
+            src/gate.rs was changed by the person:
+            41 if lease.expired(now) {
+
+  compacted what came before was summed up
+            The gate opened late. We found line 41.
+
+            Left to do
+            • the test
+
+  note      model
+            opus from here on
+
+✗ note      turn                                                          failed
+            the usage limit was reached
+
+  internal  queue-operation
+
+  unknown   hologram
+            type: hologram
+            depth: 3
+

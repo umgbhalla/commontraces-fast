@@ -1,0 +1,36 @@
+======== 80 columns, closed
+  read      src/gate.rs                                              lines 36-39
+
+  read      Cargo.toml                                                   2 lines
+
+  read      src/a.rs and 2 more
+
+  read      ~/shot.png
+            picture  image/png  120 KB
+
+✗ read      …/into/the/folders/of/this/project/there/is/nothing/here.rs   failed
+            File does not exist.
+
+======== 80 columns, open
+  read      src/gate.rs                                              lines 36-39
+     36      /// Opens when the lease is still good.
+     37      pub fn open(&self) -> bool {
+     38          true
+     39      }
+
+  read      Cargo.toml                                                   2 lines
+      1  [package]
+      2  name = "gate"
+
+  read      src/a.rs and 2 more
+            src/b.rs
+            /etc/hosts
+    a
+    b
+
+  read      ~/shot.png
+            picture  image/png  120 KB
+
+✗ read      …/into/the/folders/of/this/project/there/is/nothing/here.rs   failed
+            File does not exist.
+
