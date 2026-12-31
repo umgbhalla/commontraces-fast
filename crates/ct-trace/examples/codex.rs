@@ -113,7 +113,9 @@ fn open_all(homes: &Homes, pick: &[SessionInfo], each: bool) {
     let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
     let mut missing: BTreeMap<String, usize> = BTreeMap::new();
     let mut tools: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut said_twice, mut inherited) = (0, 0);
+    let mut twice_told: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut pictures: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut inherited = 0;
     let (mut failed, mut stored, mut twice, mut raw, mut full) = (0, 0, 0, 0, 0);
     for s in pick {
         let start = Instant::now();
@@ -147,7 +149,11 @@ fn open_all(homes: &Homes, pick: &[SessionInfo], each: bool) {
         for (k, n) in trace.unknown() {
             *unknown.entry(k).or_default() += n;
         }
-        said_twice += steps.windows(4).filter(|w| w[1..].iter().any(|s| says_the_same(&w[0], s))).count();
+        for w in steps.windows(4) {
+            if w[1..].iter().any(|s| says_the_same(&w[0], s)) {
+                *twice_told.entry(name(&w[0].what)).or_default() += 1;
+            }
+        }
         inherited += steps.iter().filter(|s| s.aside).count();
         for st in &steps {
             if let What::Tool { name, server, .. } = &st.what {
@@ -166,8 +172,19 @@ fn open_all(homes: &Homes, pick: &[SessionInfo], each: bool) {
         if let Some((_, steps)) = &end {
             let new = steps.iter().filter(|s| !ids.contains(s.id.as_str())).count();
             if new > 0 {
-                println!("  {new} of the {} steps of the end have another id later", steps.len());
+                println!("  {new} of the {} steps of the end have a new id later", steps.len());
             }
+        }
+        let picture = steps.iter().find(|s| match &s.what {
+            What::Said { pictures, .. } | What::Read { pictures, .. } | What::Tool { pictures, .. } => {
+                !pictures.is_empty()
+            }
+            _ => false,
+        });
+        match picture.map(|s| trace.picture(s, 0)) {
+            Some(Ok(bytes)) => *pictures.entry(if bytes.is_empty() { "empty" } else { "read" }).or_default() += 1,
+            Some(Err(_)) => *pictures.entry("gone").or_default() += 1,
+            None => {}
         }
         // One step in the middle, read again in whole.
         if let Some(step) = steps.get(steps.len() / 2) {
@@ -191,12 +208,15 @@ fn open_all(homes: &Homes, pick: &[SessionInfo], each: bool) {
         all.sort_by(f64::total_cmp);
         all.get(((all.len() as f64 - 1.0) * part).max(0.0) as usize).copied().unwrap_or(0.0)
     };
-    println!("opened {}, failed {failed}, ids twice {twice}, raw failed {raw}, full of another kind {full}", all.len());
+    println!(
+        "opened {}, failed {failed}, ids twice {twice}, raw failed {raw}, whole step of a wrong kind {full}",
+        all.len()
+    );
     println!("  all: median {:.1} ms, 95% {:.1}, most {:.1}", at(&mut all, 0.5), at(&mut all, 0.95), at(&mut all, 1.0));
     println!("  end: {} given, median {:.1} ms, most {:.1}", ends.len(), at(&mut ends, 0.5), at(&mut ends, 1.0));
     println!("  steps {kinds:?}");
-    println!("  unknown {unknown:?}, said twice {said_twice}, inherited {inherited}");
-    println!("  tools {tools:?}");
+    println!("  unknown {unknown:?}, told twice {twice_told:?}, inherited {inherited}");
+    println!("  tools {tools:?}, pictures {pictures:?}");
     println!("  items in the database {stored}, without a step of their id {missing:?}");
 }
 
@@ -204,6 +224,7 @@ fn open_all(homes: &Homes, pick: &[SessionInfo], each: bool) {
 fn says_the_same(a: &Step, b: &Step) -> bool {
     match (&a.what, &b.what) {
         (What::Said { who: w, text: a, .. }, What::Said { who: v, text: b, .. }) => w == v && a == b,
+        (What::Ran { command: a, .. }, What::Ran { command: b, .. }) => a == b,
         (What::Thought { text: a }, What::Thought { text: b }) => a == b && !a.is_empty(),
         _ => false,
     }

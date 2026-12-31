@@ -96,10 +96,10 @@ pub fn output(text: &str) -> Output {
             out.exit = n.parse().ok();
         } else if let Some(n) = number("Wall time:").or_else(|| number("Wall time")) {
             out.took = n.parse().ok();
-        } else if let Some(n) =
-            number("Process running with session ID").or_else(|| number("Script running with cell ID"))
-        {
+        } else if let Some(n) = number("Process running with session ID") {
             out.session = Some(n.into());
+        } else if let Some(n) = number("Script running with cell ID") {
+            out.session = Some(format!("cell {n}"));
         } else if line == "Script failed" {
             out.failed = true;
         } else if !["Script completed", "Chunk ID:", "Original token count:", "Total output lines:"]

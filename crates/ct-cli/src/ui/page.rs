@@ -157,6 +157,7 @@ impl Page {
 
     fn part(&mut self, part: Part) {
         let picked = self.step().map(|s| s.id.clone());
+        let from_end = self.shown.len() - self.picked.min(self.shown.len());
         let top = self.shown.get(self.top.0).map(|i| self.steps[*i].id.clone());
         match part {
             Part::End { steps, turns } => (self.steps, self.turns) = (steps, turns),
@@ -191,7 +192,8 @@ impl Page {
                 self.shown.iter().position(|i| self.steps[*i].id == id)
             };
             let (picked, top) = (at(picked), at(top));
-            self.picked = picked.unwrap_or(0);
+            // a step can have another id when all is read
+            self.picked = picked.unwrap_or(self.shown.len().saturating_sub(from_end));
             self.top = (top.unwrap_or(self.picked), if top.is_some() { self.top.1 } else { 0 });
         } else {
             // what the harness told the model comes before the first prompt, and is there to scroll up to

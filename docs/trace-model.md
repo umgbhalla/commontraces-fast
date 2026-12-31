@@ -6,17 +6,23 @@ As seen on 2026-12-31. Structure only. Names with a number in them (state_5.sqli
 
 | What | Where | Use it for |
 |---|---|---|
-| Thread list | state_5.sqlite, table threads | id, title, name, cwd, model, effort, tokens_used, git branch, archived, created and updated, thread_source (user, subagent and a few others, or null), first_user_message |
-| Who started whom | state_5.sqlite, thread_spawn_edges | parent_thread_id, child_thread_id |
-| Turns | thread_history_1.sqlite, thread_turns | status (completed, failed, interrupted, inProgress), start, end, duration, first and last item, byte offset in the rollout |
-| Items, ready to draw | thread_history_1.sqlite, thread_items | item_json by item_type, indexed on (thread_id, rollout_ordinal). The last 100 of a very long thread take a few ms |
-| Raw log | sessions/Y/M/D/rollout-*.jsonl and .jsonl.zst, archived_sessions/ | the source. Needed where there are no items (many threads have none), for token counts, world state and compaction, and to follow a live thread before the database has it |
-| The rest | session_index.jsonl (names), history.jsonl (prompts typed), goals_1.sqlite, memories_1.sqlite, generated_images/ | names, goals, pictures |
+| Thread list | state_5.sqlite, table threads | id, title, name, cwd, model, effort, tokens_used, git branch, archived, created, updated and recency, source, thread_source (user, subagent and a few others; empty in older ones), agent_nickname, agent_role, agent_path, first_user_message |
+| Who started whom | state_5.sqlite, thread_spawn_edges | parent_thread_id, child_thread_id. For some threads only the source column names the parent |
+| Turns | thread_history_1.sqlite, thread_turns | status, start, end, duration, error. One that is inProgress can be long dead |
+| Items, ready to draw | thread_history_1.sqlite, thread_items | item_json by item_type, indexed on (thread_id, rollout_ordinal). rollout_ordinal is the ordinal of the line in the rollout. The last 200 of any thread: 2 to 9 ms |
+| Raw log | sessions/Y/M/D/rollout-*.jsonl and .jsonl.zst, archived_sessions/ | the source of every step |
+| Who is there | thread-writer-locks/ID.lock | held (flock) by the program that has the thread open. fcntl F_GETLK sees that on macOS without taking it, on Linux not |
+| The rest | session_index.jsonl (names, all of them in threads.name too), history.jsonl, goals_1.sqlite, memories_1.sqlite, generated_images/ | names only without the database |
 
-- **Most rollouts are only there as .jsonl.zst**, while threads.rollout_path still says .jsonl.
-- Unpacking takes some ms for most files, and under a second for hundreds of MB.
-- Item types, most first: reasoning, commandExecution (command, cwd, aggregatedOutput, exitCode, durationMs), agentMessage, subAgentActivity (agentThreadId), imageView, collabAgentToolCall (prompt, model, receiverThreadIds), fileChange (changes), mcpToolCall (server, tool, arguments, result, error, durationMs), userMessage, webSearch, functionCallOutput, sleep, contextCompaction, imageGeneration, enteredReviewMode and exitedReviewMode, dynamicToolCall.
-- In the raw log the same items are event_msg/item_completed. The old viewer skips every event_msg, and with it exit codes, durations, diffs and subagents.
+- **Most rollouts are only there as .jsonl.zst**, while threads.rollout_path says .jsonl. A few are not in the database, and some of those are empty files.
+- **The database is not complete.** Many threads have no items. In the others what was only a call and its output is missing: every command and patch from before April 2026, and in code mode a script that ran nothing with an item of its own. The database never has harness context either. So steps are read from the rollout, and the database gives the end of a large packed one and stands in when the rollout is gone.
+- A rollout says most things twice: response_item is the model's record (message, reasoning, function_call and custom_tool_call with their outputs, agent_message), event_msg/item_completed the finished item. Old rollouts have item_completed too, it seems because Codex rewrote them, for messages and reasoning. An item has the id of its call, except in code mode: there the call is a script (custom_tool_call exec) and the items in it have ids of their own.
+- item-7 is an id only within its turn. A reasoning item from before August 2026 comes many times under one id, each time with more in it; the database keeps the place of the first and the text of the last.
+- A fork's rollout begins with the turns it was given from its parent. They are the ones whose turn id (a UUID with its time) is older than the thread's own; the database leaves them out.
+- Newer versions encrypt what an agent is told: the text is encrypted_content, and first_user_message is empty. Its task is then only known by the name in agent_path.
+- At work now means: the lock is held and the rollout's last turn mark is task_started. A held lock alone is not enough: the app holds threads that have been idle for days.
+- Reading a whole rollout, unpacking included: a few ms for most, under a second for hundreds of MB packed.
+- Item types: reasoning, commandExecution (command, commandActions, cwd, aggregatedOutput, exitCode, durationMs), agentMessage (may carry questions), subAgentActivity (agentThreadId, agentPath, kind), imageView, collabAgentToolCall (only wait), fileChange (changes; for an added or deleted file diff is its content), mcpToolCall, userMessage, webSearch, functionCallOutput, sleep, contextCompaction, imageGeneration (result is base64), enteredReviewMode and exitedReviewMode, plan, hookPrompt, dynamicToolCall. In the rollout they start with a capital, their fields are written like_this, and webSearch, sleep and imageGeneration can be an Extension with a kind.
 
 ## Claude Code, ~/.claude (no database of sessions: files only)
 

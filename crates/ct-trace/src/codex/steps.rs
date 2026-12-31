@@ -6,7 +6,7 @@
 //! command before April 2026, is made from the model's records alone.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -74,6 +74,8 @@ struct Call {
     step: usize,
     name: String,
     ids: Vec<String>,
+    /// It only looks again at what an earlier call began, and has that one's step.
+    more: bool,
     /// There is a finished item for it, which knows better than its output.
     item: bool,
     /// A script for code mode that is still running.
@@ -116,7 +118,9 @@ pub struct Builder {
     calls: HashMap<String, Call>,
     /// Calls without an output yet.
     open: Vec<String>,
-    /// Commands that go on after their call, by the number Codex gave them.
+    /// Commands whose item has come: what is still said of them after that says nothing new.
+    ended: HashSet<usize>,
+    /// Commands and scripts that go on after their call, by the number Codex gave them.
     sessions: HashMap<String, usize>,
     /// Commands read from scripts, whose items may come after the script has ended.
     from_scripts: HashMap<String, usize>,
@@ -212,7 +216,11 @@ impl Builder {
                 self.bookkeeping(kind, &at);
                 true
             }
-            "world_state" | "inter_agent_communication_metadata" => {
+            "realtime_item" => {
+                self.note(&type_of(raw).replace('_', " "), "", Status::Done, &at);
+                true
+            }
+            "world_state" | "inter_agent_communication_metadata" | "retained_context" => {
                 self.bookkeeping(kind, &at);
                 true
             }
@@ -303,8 +311,7 @@ impl Builder {
             "agent_reasoning" | "agent_reasoning_raw_content" => self.thought(None, text(&v, "text"), true, at),
             "exec_command_end" => {
                 if let Ok(c) = Command::deserialize(&v) {
-                    let m = c.made(self.keep);
-                    self.finished(id, m, (None, None), at);
+                    self.command_ended(id, &c, (None, None), at);
                 }
             }
             "patch_apply_end" => {
@@ -432,8 +439,7 @@ impl Builder {
         if first.eq_ignore_ascii_case("commandExecution")
             && let Ok(c) = serde_json::from_str::<Command>(raw)
         {
-            let m = c.made(self.keep);
-            self.finished(c.id.into_owned(), m, ms, at);
+            self.command_ended(c.id.clone().into_owned(), &c, ms, at);
             return true;
         }
         let Ok(v) = serde_json::from_str::<Value>(raw) else { return false };
@@ -462,7 +468,12 @@ impl Builder {
                 }
             }
             "userMessage" => self.person_said(Some(&id), m, at),
-            "contextCompaction" => self.compaction("item", "", at),
+            "contextCompaction" => {
+                self.compaction("item", "", at);
+                if let Some(step) = self.compacted.as_ref().map(|c| c.0) {
+                    self.rename(step, &id);
+                }
+            }
             "plan" => self.finished(format!("{}/plan", self.turn), m, ms, at),
             _ => self.finished(id, m, ms, at),
         }
@@ -522,13 +533,18 @@ impl Builder {
         self.agent_step(step, at);
     }
 
+    /// Keep what a step's pictures are made of. One record can have only the name of a file, and the other its bytes.
+    fn pictures(&mut self, step: usize, data: Vec<String>) {
+        if self.keep == Keep::All && data.iter().any(|d| !d.is_empty()) {
+            self.data.insert(self.steps[step].id.clone(), data);
+        }
+    }
+
     /// Give a step what a better record says, and leave it where it is.
     fn replace(&mut self, step: usize, m: Made, at: &At) {
         self.source(step, at);
+        self.pictures(step, m.data);
         let s = &mut self.steps[step];
-        if self.keep == Keep::All {
-            self.data.insert(s.id.clone(), m.data);
-        }
         s.status = m.status;
         s.took = m.took.or_else(|| Some((at.time? - s.started?).max(0.0)));
         s.what = match (std::mem::replace(&mut s.what, What::Bookkeeping { kind: String::new() }), m.what) {
@@ -577,14 +593,22 @@ impl Builder {
 
     /// Something that has ended, with an id that its call may have too.
     fn finished(&mut self, id: String, m: Made, ms: (Option<f64>, Option<f64>), at: &At) {
+        self.ended_as(id, m, None, ms, at);
+    }
+
+    /// A command that has ended. Its script is known by it, since the two have other ids.
+    fn command_ended(&mut self, id: String, c: &Command, ms: (Option<f64>, Option<f64>), at: &At) {
+        let command = calls::command(&c.command);
+        self.ended_as(id, c.made(self.keep), Some(&command), ms, at);
+    }
+
+    fn ended_as(&mut self, id: String, m: Made, command: Option<&str>, ms: (Option<f64>, Option<f64>), at: &At) {
         for id in &self.open {
             if let Some(c) = self.calls.get_mut(id).filter(|c| c.script) {
                 let step = c.step;
-                match (&self.steps[step].what, &m.what) {
+                match (&self.steps[step].what, command) {
                     // The step was made from the script and is this very command: the item takes it over.
-                    (What::Ran { command: a, .. }, What::Ran { command: b, .. })
-                        if a == b && self.from_scripts.contains_key(a) =>
-                    {
+                    (What::Ran { command: a, .. }, Some(b)) if a == b && self.from_scripts.contains_key(a) => {
                         c.item = true;
                     }
                     _ if c.item => {}
@@ -598,10 +622,10 @@ impl Builder {
         }
         let took = m.took.or_else(|| Some((ms.1? - ms.0?) / 1000.0));
         let m = Made { took, ..m };
-        let step = self.by_id.get(&id).copied().or_else(|| {
-            let What::Ran { command, .. } = &m.what else { return None };
-            self.from_scripts.remove(command)
-        });
+        let step = self.by_id.get(&id).copied().or_else(|| self.from_scripts.remove(command?));
+        if command.is_some() {
+            self.ended.insert(step.unwrap_or(self.steps.len()));
+        }
         if let Some(step) = step {
             if let Some(c) = self.calls.get_mut(&id) {
                 c.item = true;
@@ -705,6 +729,7 @@ impl Builder {
                 self.rename(step, id);
             }
         } else {
+            self.pictures(step, m.data);
             self.source(step, at);
         }
     }
@@ -1015,15 +1040,20 @@ mod tests {
     fn a_script_gives_way_to_what_happened_in_it() {
         let one = "const r = await tools.exec_command({cmd:\"make\"}); text(r.output);";
         // The command's own item is the script's step, also when it comes after the script has ended.
-        for late in [false, true] {
-            let mut all = vec![script("c", one), ran("i", "make"), script_back("c", "part")];
+        for (late, kind) in [(false, "unknown"), (true, "unknown"), (true, "read")] {
+            let mut item = ran("i", "make");
+            item.1["item"]["parsed_cmd"][0]["type"] = kind.into();
+            let mut all = vec![script("c", one), item, script_back("c", "part")];
             if late {
                 all.swap(1, 2);
             }
             let b = read(&all);
             assert_eq!(b.steps.len(), 1, "{late}");
             assert_eq!((b.steps[0].id.as_str(), b.steps[0].took), ("c", Some(3.0)));
-            assert!(matches!(&b.steps[0].what, What::Ran { output, .. } if output.head == "all\n"));
+            let (What::Ran { output, .. } | What::Read { text: output, .. }) = &b.steps[0].what else {
+                panic!("neither")
+            };
+            assert_eq!(output.head, "all\n");
         }
         // One with several commands stays as bookkeeping beside them.
         let b = read(&[
@@ -1036,6 +1066,28 @@ mod tests {
         // Without an item the script is all there is.
         let b = read(&[script("c", one), script_back("c", "out")]);
         assert!(matches!(&b.steps[0].what, What::Ran { output, .. } if output.head == "out"));
+    }
+
+    #[test]
+    fn a_script_that_is_waited_for_is_one_step() {
+        let waited = |id: &str, out: &str| {
+            let out = json!([{"type": "input_text", "text": out}]);
+            ("response_item", json!({"type": "function_call_output", "call_id": id, "output": out}))
+        };
+        let mut all = vec![
+            script("c", "const r = await tools.exec_command({cmd:'make'}); text(r.output);"),
+            waited("c", "Script running with cell ID 3\nWall time 10.0 seconds\nOutput:\none\n"),
+            call("w", "wait", json!({"cell_id": "3"})),
+            waited("w", "Script completed\nWall time 5.0 seconds\nOutput:\ntwo\n"),
+        ];
+        let b = read(&all);
+        assert_eq!((b.steps.len(), b.steps[0].took), (1, Some(15.0)));
+        assert!(matches!(&b.steps[0].what, What::Ran { output, background: false, .. } if output.head == "one\ntwo\n"));
+        // What the finished command says of itself is not said again.
+        all.insert(3, ran("i", "make"));
+        let b = read(&all);
+        assert_eq!((b.steps.len(), b.steps[0].took), (1, Some(3.0)));
+        assert!(matches!(&b.steps[0].what, What::Ran { output, .. } if output.head == "all\n"));
     }
 
     #[test]

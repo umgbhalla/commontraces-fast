@@ -153,6 +153,24 @@ fn a_log_that_grows() {
     assert_eq!((turns[0].status, t.info().status), (Status::Done, Status::Done));
 }
 
+/// Only macOS tells who holds a lock of this kind.
+#[cfg(target_os = "macos")]
+#[test]
+fn only_a_thread_that_is_held_is_at_work() {
+    let f = Folder::new();
+    let path = f.write(ONE, &a_log(ONE));
+    let locks = f.0.path().join("thread-writer-locks");
+    fs::create_dir(&locks).unwrap();
+    let lock = fs::File::create(locks.join(format!("{ONE}.lock"))).unwrap();
+    // The turn is open, but the program went away.
+    assert_eq!(f.list().sessions[0].status, Status::Unknown);
+    lock.lock().unwrap();
+    assert_eq!(f.list().sessions[0].status, Status::Running);
+    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    log.write_all(text(&[line("event_msg", json!({"type": "task_complete", "turn_id": "t"}))]).as_bytes()).unwrap();
+    assert_eq!(f.list().sessions[0].status, Status::Unknown);
+}
+
 /// Pack a log, and keep this much of what comes out.
 fn pack(path: &Path, keep: impl Fn(usize) -> usize) {
     let packed = zstd::encode_all(&fs::read(path).unwrap()[..], 3).unwrap();

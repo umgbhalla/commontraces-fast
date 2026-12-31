@@ -22,19 +22,20 @@ impl Builder {
             Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| input.clone()),
             v => v.clone(),
         };
-        // What is typed into a command that goes on belongs to the command.
-        if name == "write_stdin"
-            && text(&args, "chars").is_empty()
-            && let Some(&step) = self.sessions.get(&number(args.get("session_id")))
-        {
-            self.source(step, at);
-            self.steps[step].status = Status::Running;
-            self.open.push(id.clone());
-            self.calls.insert(id, Call { step, name, ids: vec![], item: false, script: false, inner: false });
-            return;
-        }
         let script = name == "exec" && kind == "custom_tool_call";
         let inside = if script { input.as_str().and_then(calls::only_call) } else { None };
+        // To look again at something that goes on is a part of that.
+        let (tool, given) = inside.as_ref().map_or((name.as_str(), &args), |(t, a)| (t.as_str(), a));
+        if let Some(step) = self.goes_on(tool, given) {
+            self.source(step, at);
+            if !self.ended.contains(&step) {
+                self.steps[step].status = Status::Running;
+            }
+            self.open.push(id.clone());
+            let script = script || name == "wait";
+            self.calls.insert(id, Call { step, name, ids: vec![], more: true, item: false, script, inner: false });
+            return;
+        }
         let whole = written(Some(input));
         let (what, ids) = match &inside {
             Some((tool, args)) => self.asked_for("", tool, args, &whole),
@@ -48,7 +49,17 @@ impl Builder {
         self.open.push(id.clone());
         // Only scripts, and the waiting for them, have other things happen inside.
         let script = script || matches!(&self.steps[step].what, What::Tool { name, .. } if name == "wait");
-        self.calls.insert(id, Call { step, name, ids, item: false, script, inner: false });
+        self.calls.insert(id, Call { step, name, ids, more: false, item: false, script, inner: false });
+    }
+
+    /// The step of the command or the script that a call only looks at again.
+    fn goes_on(&self, tool: &str, args: &Value) -> Option<usize> {
+        let key = match tool {
+            "write_stdin" if text(args, "chars").is_empty() => written(args.get("session_id")),
+            "wait" => format!("cell {}", written(Some(args.get("cell_id")?))),
+            _ => return None,
+        };
+        self.sessions.get(&key).copied()
     }
 
     /// What a call is going to do, from its arguments alone. whole is how they were written.
@@ -85,7 +96,7 @@ impl Builder {
             }
             // In code mode wait is for a script, and for agents it is wait_agent.
             "wait" if args.get("cell_id").is_some() => self.tool(server, name, whole),
-            _ => match items::agent_verb(name) {
+            _ => match items::agent_verb(name.strip_prefix("multi_agent_v1__").unwrap_or(name)) {
                 Some(verb) => self.agent(verb, args),
                 None => {
                     let (server, name) = match name.strip_prefix("mcp__").and_then(|n| n.split_once("__")) {
@@ -145,17 +156,16 @@ impl Builder {
             return self.push(Some(id), Made { data, ..Made::new(what) }, at);
         };
         let (step, item, ids, name) = (call.step, call.item, call.ids.clone(), call.name.clone());
-        let hidden = call.inner;
+        let (hidden, more) = (call.inner, call.more);
         self.source(step, at);
-        if self.keep == Keep::All && !data.is_empty() && !item {
-            self.data.insert(self.steps[step].id.clone(), data);
-        }
-        if item {
+        self.pictures(step, data);
+        if item || (more && self.ended.contains(&step)) {
             return;
         }
         let out = calls::output(&said);
         let empty = out.text.trim().is_empty();
-        if hidden || (name == "wait" && empty && !out.failed) {
+        let hidden = hidden || matches!(self.steps[step].what, What::Bookkeeping { .. });
+        if hidden || (name == "wait" && !more && empty && !out.failed) {
             if out.failed {
                 self.steps[step].what = self.tool("", &name, "");
                 self.steps[step].status = Status::Failed;
@@ -171,9 +181,8 @@ impl Builder {
         let took = out.took.or_else(|| Some((at.time? - self.steps[step].started?).max(0.0)));
         self.give(step, out, &said, &ids, pictures);
         let s = &mut self.steps[step];
-        s.took = match (name.as_str(), s.took, took) {
-            // The time of each look at a command that goes on.
-            ("write_stdin", Some(a), Some(b)) => Some(a + b),
+        s.took = match (s.took, took) {
+            (Some(a), Some(b)) if more => Some(a + b),
             _ => took,
         };
     }
@@ -181,12 +190,14 @@ impl Builder {
     /// Put what came back where it belongs in the step.
     fn give(&mut self, step: usize, out: calls::Output, said: &str, ids: &[String], pictures: Vec<crate::Picture>) {
         let keep = self.keep;
+        let mut sessions = vec![out.session.clone()];
         let mut status = if out.failed { Status::Failed } else { Status::Done };
         let mut inner = out;
         // A script that hands on what a command gave it.
         let once = calls::output(&inner.text);
         if once.text != inner.text || once.exit.is_some() {
             status = if once.failed { Status::Failed } else { status };
+            sessions.push(once.session.clone());
             inner = calls::Output { took: once.took.or(inner.took), session: once.session.or(inner.session), ..once };
         }
         if let (What::Ran { .. }, false) = (&self.steps[step].what, pictures.is_empty()) {
@@ -196,15 +207,8 @@ impl Builder {
             What::Ran { exit, output, background, .. } => {
                 *exit = inner.exit.or(*exit);
                 let before = [output.head.as_str(), &output.tail].concat();
-                *output = if output.is_empty() {
-                    keep.output(&inner.text)
-                } else {
-                    joined(output, &before, &inner.text, keep)
-                };
+                *output = joined(output, &before, &inner.text, keep);
                 *background = inner.session.is_some();
-                if let Some(s) = inner.session {
-                    self.sessions.insert(s, step);
-                }
             }
             What::Edited { said, .. } => {
                 let worked = inner.text.starts_with("Success") || inner.text.trim() == "{}";
@@ -219,10 +223,14 @@ impl Builder {
             What::Read { text, .. } => *text = keep.output(&inner.text),
             What::Agent { .. } => return self.agent_gave(step, said, status),
             What::Tool { output, pictures: p, .. } => {
-                *output = keep.output(&inner.text);
-                *p = pictures;
+                let before = [output.head.as_str(), &output.tail].concat();
+                *output = joined(output, &before, &inner.text, keep);
+                p.extend(pictures);
             }
             _ => {}
+        }
+        for s in sessions.into_iter().flatten() {
+            self.sessions.insert(s, step);
         }
         self.steps[step].status = status;
     }
@@ -431,8 +439,4 @@ fn last_word(state: &Value) -> String {
         Value::String(s) => s.clone(),
         _ => String::new(),
     }
-}
-
-fn number(v: Option<&Value>) -> String {
-    written(v)
 }
