@@ -1,0 +1,19 @@
+[package]
+name = "ct-cli"
+description = "ct: find your agent traces, scrub them on your own machine, and share them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ct"
+path = "src/main.rs"
+
+[dependencies]
+ct-core.workspace = true
+
+[lints]
+workspace = true

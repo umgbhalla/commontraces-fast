@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = ["crates/ct-core", "crates/ct-gitleaks", "crates/ct-cli", "conformance"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/MonliH/commontraces"
+publish = false
+
+[workspace.dependencies]
+ct-core = { path = "crates/ct-core" }
+ct-gitleaks = { path = "crates/ct-gitleaks" }
+ct-cli = { path = "crates/ct-cli" }
+aho-corasick = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+crossterm = "0.29"
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+glob = "0.3"
+indexmap = "2"
+jiff = "0.2"
+memchr = "2"
+regex = "1"
+regex-automata = "0.4"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+unicode-width = "0.2"
+ureq = "3"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

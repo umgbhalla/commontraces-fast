@@ -1,0 +1,23 @@
+[package]
+name = "ct-conformance"
+description = "Replays what the Python answered against the Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ct-probe"
+path = "src/main.rs"
+
+[dependencies]
+ct-core.workspace = true
+ct-gitleaks.workspace = true
+ct-cli.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

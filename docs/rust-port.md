@@ -19,8 +19,8 @@ Carnage (https://github.com/stefanpenner/carnage) is the dev loop and lint polic
 ## `ct` lives beside `commontraces`
 - Writes only under `$XDG_CONFIG_HOME/commontraces-ct` and `$XDG_CACHE_HOME/commontraces-ct` (same base-directory rules as the Python, including Windows).
 - Never writes, locks, renames or deletes anything under the original's `commontraces` config or cache folders, its uv tool, or its binary.
-- Reads the original's config.json only for include/exclude folders. An exclusion in either config excludes the folder. If that file exists and can't be read or parsed, refuse to upload and say why.
-- Does not copy the original's token. `ct login` makes its own device token.
+- Reads the original's config.json only for include/exclude folders and that first login. An exclusion in either config excludes the folder. If that file exists and can't be read or parsed, refuse to upload and say why.
+- First run: if `ct` has no login, it copies site, token and name from the original's config.json into its own config (mode 0600). The original is only read. The token is never printed. `ct logout` removes only `ct`'s copy, and `ct` remembers that, so the next run doesn't copy it back. `ct login` makes its own device token.
 - Never self-updates from `/commontraces.py` or `/api/cli`.
 - `remind` and `auto` are off until turned on in `ct`. Hook edits recognise only `ct`'s own entries.
 - The Python claims any hook whose command contains both `commontraces` and ` remind --for `, and any Codex config.toml containing ` remind --for codex`. So `ct` hooks run `ct hook --agent NAME`, never contain ` remind --for `, and use the key `ct` in Antigravity's hooks file. Test this against the real Python functions.
@@ -48,7 +48,16 @@ Carnage (https://github.com/stefanpenner/carnage) is the dev loop and lint polic
 - The rate-limit table drops old keys.
 
 ## Order and gates
-1. Recorder and fixtures  2. ct-core  3. ct-cli  4. ct-server  5. speed  6. UI  7. review and side-by-side benchmark
+Set by the owner on 2026-12-31: the owner wants to use the list and the reader first.
+1. Recorder and fixtures, ct-core  2. Discovery and listing  3. Reading a session  4. The list screen (MILESTONE1)
+5. Cleaning and prep  6. The rest of ct, with upload and publish last  7. ct-server  8. speed  9. site UI  10. review and side-by-side benchmark
+
+The list and reader follow docs/ct-viewer.md:
+- The list screen has no cap (the Python stops at 300). It paints at once and reads rows lazily, visible ones first, the rest in parallel in the background.
+- It is live: source folders and databases are watched, and the cursor and selection stay on the same session. It filters by agent, folder and text.
+- Opening a row shows the session and follows it while the agent writes. That view is local and unredacted, and says so. One key shows the cleaned view.
+- `ct list` keeps the Python's default of 30 and `-n`, and gains `--live`.
+
 A step is done when its fixtures pass and the Python suite's cases for it have a Rust counterpart. Report numbers only when measured.
 
 ## Baseline (M4 Max, SQLite, 2026-12-31)

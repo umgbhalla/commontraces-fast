@@ -1,0 +1,15 @@
+[package]
+name = "ct-gitleaks"
+description = "Runs the pinned gitleaks over a trace. A crash or a timeout is an error, never a clean answer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ct-core.workspace = true
+
+[lints]
+workspace = true

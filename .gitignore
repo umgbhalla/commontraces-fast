@@ -19,3 +19,5 @@ patches/
 # editor swap files (a swap of .env holds a copy of it)
 *.swp
 *.swo
+# Rust
+/target/
