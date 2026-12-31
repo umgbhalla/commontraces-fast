@@ -195,6 +195,7 @@ dependencies = [
  "ct-core",
  "ct-gitleaks",
  "jiff",
+ "regex",
  "rusqlite",
  "tempfile",
 ]

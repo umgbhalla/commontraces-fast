@@ -1,6 +1,8 @@
 """A made-up machine: a home folder with sessions from every harness, and what the Python finds and reads there.
 
-  HOME=DIR TZ=America/New_York python3 conformance/machine.py SEED COUNT    DIR is a new, empty folder
+  HOME=DIR TZ=America/New_York python3 conformance/machine.py SEED COUNT [clean]    DIR is a new, empty folder
+
+With "clean" nothing in the databases is damaged.
 
 fixtures/machine.jsonl is seed 7 with a count of 4.
 
@@ -19,6 +21,7 @@ import generate as g
 from ops import ct
 
 HOME = pathlib.Path(ct.HOME)
+CLEAN = sys.argv[3:] == ["clean"]
 OPENCODE_1 = """create table session (id text primary key, parent_id text, title text, time_updated integer, directory text);
 create table message (id text primary key, session_id text, time_created integer, data text);
 create table part (id text primary key, message_id text, session_id text, data text);"""
@@ -71,10 +74,10 @@ def database(r, path, schema, rows):
 
 def js(r, doc, bad=0.12):
     """A document as a column holds it, sometimes with something wrong in it."""
-    while r.random() < bad:
+    while r.random() < bad and not CLEAN:
         doc = g.damage(r, doc)
     s = json.dumps(doc, ensure_ascii=r.random() < 0.5)
-    return s[:-2] if r.random() < 0.01 else s
+    return s[:-2] if r.random() < 0.01 and not CLEAN else s
 
 
 def when(r):

@@ -9,11 +9,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ct_core::convert::{
     self, Att, ConvertError, IMG, Msg, args, blob_of, field, get, get_dict, items, join_some, join_strs, msg, or,
-    push_said, summed_up, text_of, tool_call,
+    push_said, summed_up, text_of, tool_call, user_queries,
 };
 use ct_core::json::{self, Value};
 use ct_core::pictures::{MAX_IMAGE, image_kind};
 use ct_core::unicode::{one_line, strip};
+use ct_core::view::Format;
 use ct_core::{Map, dict};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
@@ -823,21 +824,11 @@ pub fn mtime(at: &std::fs::Metadata) -> f64 {
     t.map_or(0.0, |d| d.as_nanos() as f64 / 1e9)
 }
 
-/// What stands between each <user_query> and its </user_query>.
-fn user_queries(text: &str) -> Vec<&str> {
-    const OPEN: &str = "<user_query>";
-    const CLOSE: &str = "</user_query>";
-    let (mut out, mut rest) = (Vec::new(), text);
-    while let Some((_, after)) = rest.split_once(OPEN) {
-        let Some((said, more)) = after.split_once(CLOSE) else { break };
-        out.push(strip(said));
-        rest = more;
-    }
-    out
-}
+/// What each id in a store.db stands for.
+type Blobs = HashMap<String, Vec<u8>>;
 
-fn from_cursor_cli(db: &Connection) -> Result<Read> {
-    let model = cursor_cli_meta(db)?.at("lastUsedModel").clone();
+/// The messages' ids in order, and what the ids stand for.
+fn cursor_cli_order(db: &Connection) -> Result<(Vec<String>, Blobs)> {
     let (mut blobs, mut roots) = (HashMap::new(), Vec::new());
     let mut q = db.prepare("select id, data from blobs order by rowid")?;
     let mut rows = q.query([])?;
@@ -867,6 +858,12 @@ fn from_cursor_cli(db: &Connection) -> Result<Read> {
             order.extend(ids.into_iter().filter(|i| seen.insert(i.clone())));
         }
     }
+    Ok((order, blobs))
+}
+
+fn from_cursor_cli(db: &Connection) -> Result<Read> {
+    let model = cursor_cli_meta(db)?.at("lastUsedModel").clone();
+    let (order, blobs) = cursor_cli_order(db)?;
     let mut msgs = Vec::new();
     for id in &order {
         let m = bytes_json(&blobs[id]);
@@ -1255,6 +1252,96 @@ impl AgyStep<'_> {
             ));
         }
         model.cloned()
+    }
+}
+
+/// One row of a session in a database, for view::Format::events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbRow {
+    pub format: Format,
+    /// The role or type kept beside it.
+    pub role: String,
+    pub data: Vec<u8>,
+}
+
+impl Harness {
+    /// Every row of a session, in order, as it is stored. Antigravity's are given as rows of the shared format:
+    /// what it stores isn't text.
+    pub fn rows(self, path: &Path, id: &str, mut each: impl FnMut(DbRow)) -> Result<()> {
+        let db = open(path)?;
+        let mut all = |format: Format, sql: &str| -> Result<()> {
+            let mut q = db.prepare(sql)?;
+            let mut rows = q.query([id])?;
+            while let Some(r) = rows.next()? {
+                each(DbRow { format, role: text(r, 0)?.unwrap_or_default(), data: bytes(r, 1)? });
+            }
+            Ok(())
+        };
+        match self {
+            Harness::OpenCode => {
+                let t = tables(&db)?;
+                let newer = "select 1 from session_v2 where id=?";
+                if t.contains("session_v2") && db.query_row(newer, [id], |_| Ok(())).optional()?.is_some() {
+                    // an assistant's blocks are in the row, or in a table of their own
+                    let parts = if t.contains("session_part") {
+                        "case when m.type = 'assistant' and not json_valid(m.data) then m.data
+                              when m.type = 'assistant' and coalesce(json_array_length(m.data, '$.content'), 0) = 0
+                              then json_set(m.data, '$.content', json((select json_group_array(json(p.data))
+                                   from (select data from session_part where message_id = m.id order by ordinal) p)))
+                              else m.data end"
+                    } else {
+                        "m.data"
+                    };
+                    let sql =
+                        format!("select m.type, {parts} from session_message m where m.session_id=? order by m.seq");
+                    all(Format::OpenCode, &sql)
+                } else {
+                    all(
+                        Format::OpenCodePart,
+                        "select json_extract(m.data, '$.role'), p.data from message m join part p on p.message_id = m.id
+                         where m.session_id=? order by m.time_created, m.id, p.id",
+                    )
+                }
+            }
+            Harness::Goose => all(
+                Format::Goose,
+                "select case when json_valid(metadata_json) and json_extract(metadata_json, '$.agentVisible') = 0
+                 then 'hidden ' else '' end || role, content_json
+                 from messages where session_id=? order by created_timestamp, id",
+            ),
+            Harness::Cursor => {
+                let chat = cursor_value(&db, &format!("composerData:{id}"))?;
+                let heads = items_of(&chat, "fullConversationHeadersOnly")?;
+                let mut q = db.prepare("select value from cursorDiskKV where key=?")?;
+                for h in heads {
+                    let key = format!("bubbleId:{id}:{}", h.at("bubbleId").py_str());
+                    if let Some(data) = q.query_row([key], |r| bytes(r, 0)).optional()? {
+                        each(DbRow { format: Format::CursorBubble, role: String::new(), data });
+                    }
+                }
+                for b in items_of(&chat, "conversation")?.iter().filter(|_| heads.is_empty()) {
+                    let data = json::dumps(b, json::Style::PLAIN).into_bytes();
+                    each(DbRow { format: Format::CursorBubble, role: String::new(), data });
+                }
+                Ok(())
+            }
+            Harness::CursorCli => {
+                let (order, blobs) = cursor_cli_order(&db)?;
+                for id in order {
+                    let data = blobs.get(&id).cloned().unwrap_or_default();
+                    each(DbRow { format: Format::CursorCli, role: String::new(), data });
+                }
+                Ok(())
+            }
+            Harness::Antigravity => {
+                for m in from_antigravity(&db, path)?.0 {
+                    let row = Value::from(dict! { "type" => "message", "message" => m });
+                    let data = json::dumps(&row, json::Style::PLAIN).into_bytes();
+                    each(DbRow { format: Format::Pi, role: String::new(), data });
+                }
+                Ok(())
+            }
+        }
     }
 }
 

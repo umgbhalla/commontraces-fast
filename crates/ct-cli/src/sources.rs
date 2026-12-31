@@ -254,9 +254,18 @@ pub fn session_folder(name: &str) -> Option<String> {
     if sqlite::is_database(path) {
         return sqlite::folder(path, id);
     }
-    let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(256 * 1024).read_to_end(&mut head).ok()?;
-    folder_in(&String::from_utf8_lossy(&head))
+    // It is nearly always in the first rows. A match found early is the one a longer read would find: a folder
+    // cut off by the end of what was read has no quote after it, so nothing later could match.
+    let (mut file, mut head) = (std::fs::File::open(path).ok()?, Vec::new());
+    for upto in [8 * 1024, 64 * 1024, 256 * 1024_usize] {
+        let want = upto - head.len();
+        let got = file.by_ref().take(want as u64).read_to_end(&mut head).ok()?;
+        let found = folder_in(&String::from_utf8_lossy(&head));
+        if found.is_some() || got < want {
+            return found;
+        }
+    }
+    None
 }
 
 /// "claude" finds claude-code, "gemini" both of Gemini's formats, "droid" factory-droid.

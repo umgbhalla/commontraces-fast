@@ -318,6 +318,20 @@ fn clean(text: &str) -> String {
     strip(&out).to_owned()
 }
 
+/// What stands between each <user_query> and its </user_query>.
+#[must_use]
+pub fn user_queries(text: &str) -> Vec<&str> {
+    const OPEN: &str = "<user_query>";
+    const CLOSE: &str = "</user_query>";
+    let (mut out, mut rest) = (Vec::new(), text);
+    while let Some((_, after)) = rest.split_once(OPEN) {
+        let Some((said, more)) = after.split_once(CLOSE) else { break };
+        out.push(strip(said));
+        rest = more;
+    }
+    out
+}
+
 /// A tool call's arguments as the string a trace keeps them in.
 #[must_use]
 pub fn args(a: &Value) -> String {

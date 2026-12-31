@@ -52,7 +52,7 @@ Set by the owner on 2026-12-31: the owner wants to use the list and the reader f
 1. Recorder and fixtures, ct-core  2. Discovery and listing  3. Reading a session  4. The list screen (MILESTONE1)
 5. Cleaning and prep  6. The rest of ct, with upload and publish last  7. ct-server  8. speed  9. site UI  10. review and side-by-side benchmark
 
-The list and reader follow docs/ct-viewer.md:
+The design of the list and reader in docs/ct-viewer.md is being replaced by a faster one. Until it is there, the catalog, line index and screen wait. What holds either way:
 - The list screen has no cap (the Python stops at 300). It paints at once and reads rows lazily, visible ones first, the rest in parallel in the background.
 - It is live: source folders and databases are watched, and the cursor and selection stay on the same session. It filters by agent, folder and text.
 - Opening a row shows the session and follows it while the agent writes. That view is local and unredacted, and says so. One key shows the cleaned view.

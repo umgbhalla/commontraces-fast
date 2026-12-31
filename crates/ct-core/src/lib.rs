@@ -9,9 +9,11 @@ pub mod model;
 pub mod pictures;
 pub mod redact;
 pub mod rules;
+pub mod scan;
 mod tables;
 pub mod trace;
 pub mod unicode;
+pub mod view;
 
 pub use json::{Map, Value};
 

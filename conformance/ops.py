@@ -2,6 +2,7 @@
 (conformance/src/lib.rs), and the two are compared.
 
   python3 conformance/ops.py generate SEED COUNT    cases made up from a seed, with the Python's answers, as JSONL
+  python3 conformance/ops.py sessions SEED COUNT    undamaged sessions, each as a JSON string on a line
 """
 import json
 import os
@@ -149,8 +150,11 @@ def write(cases, f):
 
 if __name__ == "__main__":
     import generate
+    rnd = random.Random(int(sys.argv[2]))
+    if sys.argv[1] == "sessions":
+        for _ in range(int(sys.argv[3])):
+            print(json.dumps(generate.session(rnd, 0)))
     if sys.argv[1] == "generate":
-        rnd = random.Random(int(sys.argv[2]))
         write((answer(op, args) for op, args in generate.cases(rnd, int(sys.argv[3]))), sys.stdout)
         sys.stdout.flush()
         os._exit(0)
