@@ -9,7 +9,7 @@ use ct_trace::{Part, Picture, SessionInfo, Status, Step, Totals, Turn, What, Who
 
 use super::load::{Answer, Ask};
 use super::render::{self, Line, Look};
-use crate::viewer::text::{Style, Text};
+use crate::viewer::text::{Colours, Style, Text};
 
 /// The pictures of a step, in the order Trace::picture counts them.
 #[must_use]
@@ -75,10 +75,16 @@ pub struct Page {
     top: (usize, usize),
     pub picked: usize,
     open: HashSet<String>,
+    /// Each step as it is drawn, by its place in steps.
+    drawn: HashMap<usize, Rc<Vec<Arc<str>>>>,
+    /// The same with the empty line above it, when it has one.
     lines: HashMap<usize, Rc<Vec<Arc<str>>>>,
+    /// The steps with code that has no colours yet, and how far the colours were then.
+    waiting: HashSet<usize>,
+    colours_turn: u64,
     /// Columns, rows, and the first column on the screen.
     area: (usize, usize, usize),
-    colour: bool,
+    colour: Colours,
     home: String,
     /// Stay at the end while more comes.
     pub follows: bool,
@@ -92,7 +98,7 @@ pub struct Page {
 
 impl Page {
     #[must_use]
-    pub fn new(number: u64, info: Arc<SessionInfo>, ask: Sender<Ask>, home: &str, colour: bool) -> Page {
+    pub fn new(number: u64, info: Arc<SessionInfo>, ask: Sender<Ask>, home: &str, colour: Colours) -> Page {
         Page {
             number,
             follows: info.status == Status::Running,
@@ -106,7 +112,10 @@ impl Page {
             top: (0, 0),
             picked: 0,
             open: HashSet::new(),
+            drawn: HashMap::new(),
             lines: HashMap::new(),
+            waiting: HashSet::new(),
+            colours_turn: 0,
             area: (80, 20, 0),
             colour,
             home: home.into(),
@@ -132,7 +141,7 @@ impl Page {
             Answer::Full(step) => {
                 if let Some(i) = self.steps.iter().rposition(|s| s.id == step.id) {
                     self.steps[i] = *step;
-                    self.lines.remove(&i);
+                    self.forget(i);
                 }
             }
             Answer::Raw(id, records) => {
@@ -158,7 +167,9 @@ impl Page {
                 self.steps.truncate(from);
                 self.steps.extend(steps);
                 (self.turns, self.totals) = (turns, totals);
-                self.lines.retain(|i, _| *i + 1 < from);
+                self.drawn.retain(|i, _| *i < from);
+                self.lines.retain(|i, _| *i < from);
+                self.waiting.retain(|i| *i < from);
                 self.choose_shown();
                 if self.follows {
                     self.end(true);
@@ -169,7 +180,7 @@ impl Page {
                 return;
             }
         }
-        self.lines.clear();
+        self.forget_all();
         self.choose_shown();
         if self.follows {
             self.end(true);
@@ -196,7 +207,7 @@ impl Page {
     pub fn toggle_everything(&mut self) {
         let at = self.shown.get(self.picked).copied().unwrap_or(0);
         self.everything = !self.everything;
-        self.lines.clear();
+        self.forget_all();
         self.choose_shown();
         self.go(self.shown.partition_point(|i| *i < at));
     }
@@ -209,24 +220,55 @@ impl Page {
     /// Lay it out for a place on the screen.
     pub fn place(&mut self, width: usize, height: usize, column: usize, now: f64) {
         if (width, column) != (self.area.0, self.area.2) {
-            self.lines.clear();
+            self.forget_all();
             self.top.1 = 0;
         }
         let taller = height != self.area.1;
         self.area = (width, height, column);
         self.now = now;
+        let turn = render::colours_turn();
+        if turn != self.colours_turn {
+            self.colours_turn = turn;
+            for i in std::mem::take(&mut self.waiting) {
+                self.forget(i);
+            }
+        }
         if self.lines.len() > 4000 {
-            self.lines.clear();
+            self.forget_all();
         }
         if taller && self.follows {
             self.end(true);
         }
     }
 
-    /// The lines of one shown step. A step of another sort than the one before has an empty line above it.
-    fn lines(&mut self, at: usize) -> Rc<Vec<Arc<str>>> {
-        let i = self.shown[at];
-        if let Some(l) = self.lines.get(&i) {
+    fn forget_all(&mut self) {
+        self.drawn.clear();
+        self.lines.clear();
+        self.waiting.clear();
+    }
+
+    /// Draw a step again. Whether there is an empty line after it may change too.
+    fn forget(&mut self, i: usize) {
+        self.drawn.remove(&i);
+        self.lines.remove(&i);
+        if let Some(next) = self.shown.get(self.shown.partition_point(|s| *s <= i)) {
+            self.lines.remove(next);
+        }
+    }
+
+    pub fn set_colours(&mut self, colour: Colours) {
+        self.colour = colour;
+        self.forget_all();
+    }
+
+    /// Whether code that was drawn has no colours yet.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    fn drawn(&mut self, i: usize) -> Rc<Vec<Arc<str>>> {
+        if let Some(l) = self.drawn.get(&i) {
             return Rc::clone(l);
         }
         let step = &self.steps[i];
@@ -240,19 +282,35 @@ impl Page {
         };
         // a bug in drawing one step costs that step
         let drawn = crate::guard::safely(|| render::step(step, &look))
-            .unwrap_or_else(|bug| vec![Line { text: Text::of(Style::BAD, &bug).cut(look.width) }]);
-        let said = |s: &Step| matches!(s.what, What::Said { .. });
-        let apart = at > 0 && (said(step) || said(&self.steps[self.shown[at - 1]]));
-        let mut out: Vec<Arc<str>> = Vec::with_capacity(drawn.len() + 1);
-        out.extend(apart.then(|| Arc::from("")));
+            .unwrap_or_else(|bug| vec![Line::from(Text::of(Style::BAD, &bug).cut(look.width))]);
+        if drawn.iter().any(|l| l.waits) {
+            self.waiting.insert(i);
+        }
         let words = self.words.to_lowercase();
-        for mut l in drawn {
+        let line = |mut l: Line| {
             if !words.is_empty() {
                 l.text.mark(&places(l.text.as_str(), &words));
             }
-            out.push(l.text.line(column + 2, self.colour));
+            l.text.line(column + 2, self.colour)
+        };
+        let out: Rc<Vec<_>> = Rc::new(drawn.into_iter().map(line).collect());
+        self.drawn.insert(i, Rc::clone(&out));
+        out
+    }
+
+    /// The lines of one shown step, with an empty one above it where that is easier to read.
+    fn lines(&mut self, at: usize) -> Rc<Vec<Arc<str>>> {
+        let i = self.shown[at];
+        if let Some(l) = self.lines.get(&i) {
+            return Rc::clone(l);
         }
-        let out = Rc::new(out);
+        let mut out = self.drawn(i);
+        if let Some(before) = at.checked_sub(1).map(|b| self.shown[b]) {
+            let above = self.drawn(before).len() > 1;
+            if render::apart(&self.steps[before], above, &self.steps[i], out.len() > 1) {
+                out = Rc::new(std::iter::once(Arc::from("")).chain(out.iter().cloned()).collect());
+            }
+        }
         self.lines.insert(i, Rc::clone(&out));
         out
     }
@@ -449,7 +507,7 @@ impl Page {
 
     pub fn look_for(&mut self, words: String) -> bool {
         self.words = words;
-        self.lines.clear();
+        self.forget_all();
         let here = self.step().is_some_and(|s| has(s, &self.words.to_lowercase()));
         self.words.is_empty() || here || self.next_found(true) || self.next_found(false)
     }
@@ -462,7 +520,7 @@ impl Page {
             self.open.insert(step.id.clone());
             self.ask(Ask::Full(step));
         }
-        self.lines.remove(&i);
+        self.forget(i);
         self.touched = true;
         self.follows = false;
         if self.top.0 == self.picked {
@@ -486,7 +544,7 @@ impl Page {
         }
         if !self.words.is_empty() {
             self.words.clear();
-            self.lines.clear();
+            self.forget_all();
             return true;
         }
         false
@@ -636,7 +694,7 @@ mod tests {
     }
 
     fn page(n: usize) -> Page {
-        let mut p = Page::new(1, Arc::default(), std::sync::mpsc::channel().0, "/home/ann", false);
+        let mut p = Page::new(1, Arc::default(), std::sync::mpsc::channel().0, "/home/ann", false.into());
         p.place(80, 12, 0, 0.0);
         p.take(Answer::Part(Part::All { steps: some(n), turns: vec![], totals: Totals::default() }));
         p
@@ -684,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_step_longer_than_the_screen_is_gone_through() {
-        let mut p = Page::new(1, Arc::default(), std::sync::mpsc::channel().0, "", false);
+        let mut p = Page::new(1, Arc::default(), std::sync::mpsc::channel().0, "", false.into());
         p.place(80, 10, 0, 0.0);
         let long: String = (0..60).map(|i| format!("- line {i}\n")).collect();
         let steps = vec![step(0, said(Who::Agent, &long)), step(1, said(Who::Person, "thanks"))];

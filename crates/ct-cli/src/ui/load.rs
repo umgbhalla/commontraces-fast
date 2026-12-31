@@ -15,6 +15,8 @@ pub enum Msg {
     Listed(Harness, Listed, bool),
     /// Something of an open session: the number it was opened under, and what it is.
     Page(u64, Box<Answer>),
+    /// Whether the terminal's background is dark.
+    Dark(bool),
     /// The terminal is gone, or a signal said to stop.
     Stop,
 }

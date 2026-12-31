@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ct_trace::{Harness, SessionInfo, Status};
 
-use super::render::{Line, count};
+use super::render::{Line, tokens};
 use crate::sources::age;
 use crate::viewer::text::{Style, Text};
 
@@ -235,7 +235,7 @@ fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picke
     let right: [(usize, String); 4] = [
         (if width >= 130 { 22 } else { 0 }, s.branch.clone()),
         (if width >= 100 { 18 } else { 0 }, model(&s.model).to_owned()),
-        (if width >= 90 { 8 } else { 0 }, s.tokens.map(count).unwrap_or_default()),
+        (if width >= 90 { 8 } else { 0 }, s.tokens.map(tokens).unwrap_or_default()),
         (if width >= 74 { 13 } else { 0 }, agents(store, s)),
     ];
     let used = 3 + 5 + 8 + folder + right.iter().map(|r| r.0).sum::<usize>();
@@ -250,5 +250,5 @@ fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picke
     for (w, what) in right.iter().filter(|r| r.0 > 0) {
         t.add_cell(dim, what, w - 1).add(base, " ");
     }
-    Line { text: t.cut(width) }
+    t.cut(width).into()
 }

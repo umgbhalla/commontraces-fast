@@ -10,10 +10,10 @@ use ct_trace::{Harness, Homes, SessionInfo, Status, What};
 use super::list::{List, Scope, Store, model, title};
 use super::load::{self, Ask, Msg};
 use super::page::{Kind, Page, State, pictures};
-use super::render::{count, took};
+use super::render::{Look, money, tokens, took, turn_line};
 use crate::guard::safely;
 use crate::viewer::term::{Frame, Moving};
-use crate::viewer::text::{Style, Text};
+use crate::viewer::text::{Colours, Style, Text};
 
 const ABOVE: usize = 2;
 const BELOW: usize = 1;
@@ -34,7 +34,7 @@ enum Typing {
 
 pub struct App {
     size: (usize, usize),
-    colour: bool,
+    colour: Colours,
     home: String,
     homes: Homes,
     to: Sender<Msg>,
@@ -53,7 +53,7 @@ pub struct App {
 
 impl App {
     #[must_use]
-    pub fn new(homes: Homes, home: &str, to: Sender<Msg>, size: (usize, usize), colour: bool) -> App {
+    pub fn new(homes: Homes, home: &str, to: Sender<Msg>, size: (usize, usize), colour: Colours) -> App {
         App {
             size,
             colour,
@@ -90,6 +90,12 @@ impl App {
             Some(Screen::Page(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether code on the screen has no colours yet.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.open_page().is_some_and(Page::waits)
     }
 
     pub fn handle(&mut self, msg: Msg) {
@@ -137,6 +143,14 @@ impl App {
                 });
                 if let Some(said) = page.and_then(|p| p.take(*answer)) {
                     self.note = Some(said);
+                }
+            }
+            Msg::Dark(dark) => {
+                self.colour.dark = Some(dark);
+                for s in &mut self.screens {
+                    if let Screen::Page(p) = s {
+                        p.set_colours(self.colour);
+                    }
                 }
             }
             Msg::Stop => self.ended = true,
@@ -479,7 +493,7 @@ impl App {
             Some(Screen::Page(p)) => {
                 p.place(columns - left, height, left, now);
                 let rows = p.rows();
-                let turns = if left > 0 { outline(p, left, height, colour) } else { vec![] };
+                let turns = if left > 0 { outline(p, left, height, colour, now) } else { vec![] };
                 let why = match &p.state {
                     State::Failed(why) => Some(Text::of(Style::BAD, why)),
                     State::Reading if rows.is_empty() => Some(Text::of(Style::DIM, "reading")),
@@ -575,10 +589,10 @@ impl App {
                 t.add(Style::DIM, "  ").add(Style::DIM, &took((end - start).max(0.0)));
             }
             if let Some(n) = s.tokens {
-                t.add(Style::DIM, &format!("  {} tokens", count(n)));
+                t.add(Style::DIM, &format!("  {} tokens", tokens(n)));
             }
             if let Some(c) = p.totals.cost.or(s.cost) {
-                t.add(Style::DIM, &format!("  ${c:.2}"));
+                t.add(Style::DIM, "  ").add(Style::DIM, &money(c));
             }
             let n = self.store.children(&s.id).len();
             if n > 0 {
@@ -685,41 +699,19 @@ fn first_turn(p: &Page, height: usize) -> usize {
 }
 
 /// The turns, for the side of the screen.
-fn outline(p: &Page, width: usize, height: usize, colour: bool) -> Vec<Arc<str>> {
-    let (now, first) = (p.turn(), first_turn(p, height));
-    let digits = p.turns.len().to_string().len();
+fn outline(p: &Page, width: usize, height: usize, colour: Colours, now: f64) -> Vec<Arc<str>> {
+    let (here, first) = (p.turn(), first_turn(p, height));
+    let look = Look { width: width - 3, open: false, folder: "", home: "", now };
     let rows = p.turns.iter().enumerate().skip(first).take(height);
     rows.map(|(i, t)| {
-        let base = if i == now { Style::BOLD } else { Style::DIM };
-        let mut line = Text::of(if i == now { Style::ACCENT } else { Style::DIM }, &format!(" {:>digits$} ", i + 1));
-        let time = match t.status {
-            Status::Running => "now".into(),
-            _ => t.took.map(took).unwrap_or_default(),
-        };
-        let mark = match t.status {
-            Status::Failed => ("×", Style::BAD),
-            Status::Interrupted => ("○", Style::DIM),
-            Status::Running => ("●", Style::GOOD),
-            _ => (" ", Style::DIM),
-        };
-        let room = width.saturating_sub(digits + 2 + 2 + time.len() + 3);
-        let asked = if t.asked.is_empty() { "(went on)" } else { &t.asked };
-        line.add_cell(base, asked, room).add(Style::DIM, " ").add(mark.1, mark.0);
-        line.add(Style::DIM, &format!(" {time}"));
-        line.cut(width - 1).line(0, colour)
+        let mark = if i == here { "▌" } else { " " };
+        let mut line = Text::of(Style::ACCENT, mark);
+        line.append(&turn_line(t, i + 1, &look).text);
+        line.line(0, colour)
     })
     .collect()
 }
 
-#[must_use]
-pub fn commas(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+fn commas(n: usize) -> String {
+    super::render::commas(n as u64)
 }
