@@ -19,6 +19,7 @@ crossterm.workspace = true
 ct-core.workspace = true
 ct-gitleaks.workspace = true
 ct-sys.workspace = true
+ct-trace.workspace = true
 jiff.workspace = true
 memchr.workspace = true
 notify.workspace = true

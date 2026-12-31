@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ct-core", "crates/ct-gitleaks", "crates/ct-cli", "crates/ct-sys", "conformance"]
+members = ["crates/ct-core", "crates/ct-gitleaks", "crates/ct-cli", "crates/ct-sys", "crates/ct-trace", "conformance"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ ct-core = { path = "crates/ct-core" }
 ct-gitleaks = { path = "crates/ct-gitleaks" }
 ct-cli = { path = "crates/ct-cli" }
 ct-sys = { path = "crates/ct-sys" }
+ct-trace = { path = "crates/ct-trace" }
 aho-corasick = "1"
 alacritty_terminal = "0.26"
 base64 = "0.22"

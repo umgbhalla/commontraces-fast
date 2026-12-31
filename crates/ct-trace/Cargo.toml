@@ -1,0 +1,22 @@
+[package]
+name = "ct-trace"
+description = "Reads the sessions of Claude Code and Codex on this machine into one model: sessions, turns and steps."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+memchr.workspace = true
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

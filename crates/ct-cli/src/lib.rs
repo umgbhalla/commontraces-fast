@@ -20,6 +20,7 @@ pub mod remind;
 pub mod site;
 pub mod sources;
 pub mod sqlite;
+pub mod ui;
 pub mod upload;
 pub mod viewer;
 
