@@ -293,7 +293,7 @@ fn what_it_looks_like() {
         })
         .collect();
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
-    let time = regex::Regex::new(r"\d+ (Nov|Dec) \d\d:\d\d").unwrap();
+    let time = regex::Regex::new(r"\d+ (Nov|Dec) (\d\d:\d\d|\d{4})").unwrap();
     for (columns, rows) in [(80, 24), (120, 40), (200, 60)] {
         let env = Env::of(&home, &[]);
         let mut stage = Stage::new(&env, (columns, rows), all.clone(), now);
@@ -316,7 +316,7 @@ fn what_it_looks_like() {
             }
         }
         let out = out.replace("this Mac", "this machine").replace("raw, on this machine", "raw, on this Mac");
-        // times are shown as they are where the test runs
+        // times are shown as they are where the test runs, and as the year when that is over
         let out = time.replace_all(&out, "1 Dec 12:04");
         let path = folder.join(format!("{columns}x{rows}.txt"));
         if std::env::var_os("CT_SNAPSHOTS").is_some_and(|v| v == "write") {

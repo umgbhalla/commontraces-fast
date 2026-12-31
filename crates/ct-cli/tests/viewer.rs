@@ -218,8 +218,8 @@ fn a_session_from_the_list_to_its_calls_and_back() {
         v.keys("\r");
         let s = v.has("Thank you");
         for want in [
-            "you  1 Dec 12:04",
-            "claude  1 Dec 12:05",
+            "you  1 Dec",
+            "claude  1 Dec",
             "> thinking  the guard may",
             "> Bash  cargo test -p parser",
             "ok 2.1s",
