@@ -1,12 +1,12 @@
 //! Colours for code. The grammars are good but slow: the first lines of a language take 10 to 70 ms, and each line
-//! up to 0.2 ms after that. So a thread does it, and what it has done is kept. Until then code is drawn plain, and
-//! turn() says when it is worth drawing again.
+//! up to 0.2 ms after that. So a few threads do it, and what they have done is kept. Until then code is drawn plain,
+//! missed() says what it waits for, and news() what has come. What is on the screen goes first, then what is near it.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,38 +19,82 @@ const LINES: usize = 1500;
 const LONG: usize = 600;
 /// The longest that one text may take.
 const TIME: Duration = Duration::from_secs(2);
+/// A long text is done in parts, so that it holds nothing up and its beginning is there early.
+const PART: Duration = Duration::from_millis(4);
+const THREADS: usize = 2;
 /// How many texts can wait, and how many lines are kept.
-const WAITING: usize = 64;
+const WAITING: usize = 512;
 const KEPT: usize = 40_000;
 
 /// Where each run of one style ends in a line.
 type Runs = Vec<(usize, Style)>;
-pub type Coloured = Arc<Vec<Runs>>;
+type State = (ParseState, ScopeStack);
+
+/// The colours of a text, or of the first lines of it.
+#[derive(Clone, Default)]
+pub struct Ink {
+    lines: Arc<Vec<Runs>>,
+    whole: bool,
+}
+
+impl Ink {
+    pub fn get(&self, line: usize) -> Option<&Runs> {
+        self.lines.get(line)
+    }
+
+    /// Whether this line will have colours later.
+    pub fn waits(&self, line: usize) -> bool {
+        !self.whole && line >= self.lines.len()
+    }
+}
+
+/// How soon a text is wanted: which page it was wanted for, whether it was on the screen then, and its turn.
+type Rank = (u64, bool, std::cmp::Reverse<u64>);
 
 struct Job {
     key: u64,
+    rank: Rank,
     /// A name of a language or of a file.
     what: String,
     /// The line, with the sign of a diff, or '@' where a new part starts.
     lines: Vec<(char, String)>,
+    /// How far it is.
+    done: Vec<Runs>,
+    new: Option<State>,
+    /// The text before the change, from where the two are the same.
+    old: Option<State>,
+    spent: Duration,
 }
 
 #[derive(Default)]
 struct Desk {
     jobs: Vec<Job>,
+    /// What waits, or is being done.
     asked: HashSet<u64>,
-    done: HashMap<u64, Coloured>,
+    done: HashMap<u64, Ink>,
     /// What was used before done was last emptied.
-    before: HashMap<u64, Coloured>,
+    before: HashMap<u64, Ink>,
+    /// The beginnings of long texts.
+    parts: HashMap<u64, Ink>,
     lines: usize,
-    started: bool,
+    threads: usize,
+    page: u64,
+    asks: u64,
+    /// The texts that got colours since news() was last called.
+    news: Vec<u64>,
+    tell: Option<Box<dyn Fn() + Send>>,
 }
 
 #[derive(Default)]
 struct Worker {
     desk: Mutex<Desk>,
     news: Condvar,
-    turn: AtomicU64,
+}
+
+thread_local! {
+    /// Whether what this thread draws isn't on the screen yet.
+    static AHEAD: Cell<bool> = const { Cell::new(false) };
+    static MISSED: RefCell<Vec<u64>> = const { RefCell::new(vec![]) };
 }
 
 fn worker() -> &'static Worker {
@@ -62,10 +106,46 @@ fn desk() -> MutexGuard<'static, Desk> {
     worker().desk.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// It is another number when more code has its colours than before. Steps with lines that wait are worth drawing again.
-#[must_use]
-pub fn turn() -> u64 {
-    worker().turn.load(Ordering::Acquire)
+/// Draw something that isn't on the screen yet: its colours can wait for those that are.
+pub fn ahead<T>(draw: impl FnOnce() -> T) -> T {
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            AHEAD.set(false);
+        }
+    }
+    AHEAD.set(true);
+    let _over = Over;
+    draw()
+}
+
+/// The texts this thread has asked the colours of since it last called this, and that aren't all there.
+pub fn missed() -> Vec<u64> {
+    MISSED.take()
+}
+
+/// Call this when there is news: once, until news() is called. The threads and the grammars are made ready now.
+pub fn tell(how: impl Fn() + Send + 'static) {
+    let mut d = desk();
+    d.tell = Some(Box::new(how));
+    d.start();
+}
+
+/// The texts that got colours, or more of them, since this was last called.
+pub fn news() -> Vec<u64> {
+    std::mem::take(&mut desk().news)
+}
+
+/// Another page is on the screen, and these texts on it have no colours: they go before everything else.
+pub fn want(keys: &[u64]) {
+    let mut d = desk();
+    d.page += 1;
+    let page = d.page;
+    for j in d.jobs.iter_mut().filter(|j| keys.contains(&j.key)) {
+        (j.rank.0, j.rank.1) = (page, true);
+    }
+    drop(d);
+    worker().news.notify_all();
 }
 
 /// Wait until all code that was asked for has its colours, but not longer than this. For a page that is written once.
@@ -81,9 +161,9 @@ pub fn wait(most: Duration) {
     }
 }
 
-/// The colours of some lines, or None when they aren't there yet. A diff's '-' lines are read as the text before it,
+/// The colours of some lines, as far as they are there yet. A diff's '-' lines are read as the text before it,
 /// and the others as the text after.
-pub fn colours<'a>(what: &str, lines: impl Iterator<Item = (char, &'a str)> + Clone) -> Option<Coloured> {
+pub fn colours<'a>(what: &str, lines: impl Iterator<Item = (char, &'a str)> + Clone) -> Ink {
     let lines = lines.take(LINES);
     let mut hash = DefaultHasher::new();
     what.hash(&mut hash);
@@ -91,56 +171,108 @@ pub fn colours<'a>(what: &str, lines: impl Iterator<Item = (char, &'a str)> + Cl
     let key = hash.finish();
     let mut d = desk();
     if let Some(c) = d.done.get(&key) {
-        return Some(Arc::clone(c));
+        return c.clone();
     }
     if let Some(c) = d.before.remove(&key) {
-        d.keep(key, Arc::clone(&c));
-        return Some(c);
+        d.keep(key, c.clone());
+        return c;
     }
+    MISSED.with_borrow_mut(|m| m.push(key));
+    let ahead = AHEAD.get();
+    d.asks += 1;
+    let rank = (d.page, !ahead, std::cmp::Reverse(d.asks));
     if d.asked.insert(key) {
-        d.jobs.push(Job { key, what: what.into(), lines: lines.map(|(c, l)| (c, l.to_owned())).collect() });
-        if d.jobs.len() > WAITING {
-            let old = d.jobs.remove(0);
+        let lines = lines.map(|(c, l)| (c, l.to_owned())).collect();
+        let (done, spent) = (vec![], Duration::ZERO);
+        d.jobs.push(Job { key, rank, what: what.into(), lines, done, new: None, old: None, spent });
+        if d.jobs.len() > WAITING
+            && let Some(least) = (0..d.jobs.len()).min_by_key(|i| d.jobs[*i].rank)
+        {
+            let old = d.jobs.swap_remove(least);
             d.asked.remove(&old.key);
+            d.parts.remove(&old.key);
         }
-        if !d.started {
-            d.started = std::thread::Builder::new().name("colours".into()).spawn(work).is_ok();
-        }
+        d.start();
         worker().news.notify_all();
+    } else if let Some(j) = d.jobs.iter_mut().find(|j| j.key == key) {
+        j.rank = j.rank.max(rank);
     }
-    None
+    d.parts.get(&key).cloned().unwrap_or_default()
 }
 
 impl Desk {
-    fn keep(&mut self, key: u64, c: Coloured) {
-        self.lines += c.len() + 1;
+    fn keep(&mut self, key: u64, c: Ink) {
+        self.lines += c.lines.len() + 1;
         if self.lines > KEPT {
             self.before = std::mem::take(&mut self.done);
-            self.lines = c.len() + 1;
+            self.lines = c.lines.len() + 1;
         }
         self.done.insert(key, c);
     }
+
+    fn start(&mut self) {
+        while self.threads < THREADS {
+            // the first does only what is on the screen, so that this never waits for anything else
+            let first = self.threads == 0;
+            let made = std::thread::Builder::new().name("colours".into()).spawn(move || work(first));
+            if made.is_err() && self.threads == 0 {
+                return;
+            }
+            self.threads += 1;
+        }
+    }
+
+    /// The most wanted text.
+    fn next(&mut self, seen_only: bool) -> Option<Job> {
+        let all = self.jobs.iter().enumerate().filter(|(_, j)| !seen_only || j.rank.1);
+        let i = all.max_by_key(|(_, j)| j.rank)?.0;
+        Some(self.jobs.swap_remove(i))
+    }
+
+    fn tell(&mut self, key: u64) {
+        // nobody listens where a page is only written once
+        if let Some(tell) = &self.tell {
+            self.news.push(key);
+            if self.news.len() == 1 {
+                tell();
+            }
+        }
+    }
 }
 
-fn work() {
-    let mut languages: Option<Languages> = None;
+fn languages() -> &'static Languages {
+    static ALL: OnceLock<Languages> = OnceLock::new();
+    ALL.get_or_init(Languages::load)
+}
+
+fn work(seen_only: bool) {
+    ct_sys::matters(if seen_only { ct_sys::Matters::Now } else { ct_sys::Matters::Later });
+    let _ = catch_unwind(languages);
+    let mut d = desk();
     loop {
-        let mut d = desk();
-        // the last one first: it is what is on the screen now
-        let job = loop {
-            match d.jobs.pop() {
-                Some(j) => break j,
-                None => d = worker().news.wait(d).unwrap_or_else(PoisonError::into_inner),
-            }
+        let Some(mut job) = d.next(seen_only) else {
+            d = worker().news.wait(d).unwrap_or_else(PoisonError::into_inner);
+            continue;
         };
         drop(d);
-        let done = catch_unwind(AssertUnwindSafe(|| languages.get_or_insert_with(Languages::load).colour(&job)));
-        let mut d = desk();
-        d.asked.remove(&job.key);
+        let had = job.done.len();
+        let done = catch_unwind(AssertUnwindSafe(|| languages().colour(&mut job)));
+        d = desk();
         // a grammar with a bug costs the colours of this text, and nothing else
-        d.keep(job.key, Arc::new(done.unwrap_or_default()));
-        worker().turn.fetch_add(1, Ordering::Release);
-        worker().news.notify_all();
+        if done.unwrap_or(true) {
+            d.asked.remove(&job.key);
+            d.parts.remove(&job.key);
+            d.keep(job.key, Ink { lines: Arc::new(std::mem::take(&mut job.done)), whole: true });
+            d.tell(job.key);
+            worker().news.notify_all();
+        } else {
+            // each time there is twice as much, so that a long text isn't copied and drawn again for every part
+            if had == 0 || job.done.len() >= 2 * d.parts.get(&job.key).map_or(0, |p| p.lines.len()) {
+                d.parts.insert(job.key, Ink { lines: Arc::new(job.done.clone()), whole: false });
+                d.tell(job.key);
+            }
+            d.jobs.push(job);
+        }
     }
 }
 
@@ -203,16 +335,18 @@ impl Languages {
         self.set.find_syntax_by_token(name).or_else(|| self.set.find_syntax_by_token(known))
     }
 
-    fn colour(&self, job: &Job) -> Vec<Runs> {
-        let Some(syntax) = self.find(&job.what) else { return vec![] };
+    /// Do a part of it. True when that was the last.
+    fn colour(&self, job: &mut Job) -> bool {
+        let Some(syntax) = self.find(&job.what) else { return true };
         let fresh = || (ParseState::new(syntax), ScopeStack::new());
-        let end = Instant::now() + TIME;
-        let (mut new, mut out) = (fresh(), Vec::with_capacity(job.lines.len()));
-        // the text before the change, from where the two are the same
-        let mut old = None;
-        for (sign, line) in &job.lines {
-            if Instant::now() > end {
-                break;
+        let began = Instant::now();
+        let mut new = job.new.take().unwrap_or_else(fresh);
+        let mut old = job.old.take();
+        for (sign, line) in &job.lines[job.done.len()..] {
+            if began.elapsed() > PART {
+                job.spent += began.elapsed();
+                (job.new, job.old) = (Some(new), old);
+                return job.spent > TIME;
             }
             let state = match sign {
                 '@' => {
@@ -229,12 +363,12 @@ impl Languages {
                     &mut new
                 }
             };
-            out.push(self.line(state, line).unwrap_or_default());
+            job.done.push(self.line(state, line).unwrap_or_default());
         }
-        out
+        true
     }
 
-    fn line(&self, (state, stack): &mut (ParseState, ScopeStack), line: &str) -> Option<Runs> {
+    fn line(&self, (state, stack): &mut State, line: &str) -> Option<Runs> {
         if line.len() > LONG {
             return None;
         }
@@ -295,15 +429,47 @@ mod tests {
     #[test]
     fn code_gets_its_colours_later_and_from_the_right_side() {
         let lines = [(' ', "let a = 1;"), ('-', "/* open"), ('+', "let b = \"é\";"), (' ', "let c = 2;")];
-        assert!(colours("src/a.rs", lines.into_iter()).is_none());
+        assert!(colours("src/a.rs", lines.into_iter()).waits(0) && missed().len() == 1);
         wait(Duration::from_secs(20));
-        let c = colours("src/a.rs", lines.into_iter()).unwrap();
+        let c = colours("src/a.rs", lines.into_iter());
+        assert!(!c.waits(0) && missed().is_empty());
+        let c = c.lines;
         assert_eq!(c[0][0], (3, Style::KEYWORD));
         assert_eq!(c[1], [(7, Style::COMMENT)]);
         // the comment that was taken out doesn't go on
         assert_eq!((c[2][0], c[3][0]), ((3, Style::KEYWORD), (3, Style::KEYWORD)));
         assert!(c[2].contains(&(12, Style::STRING)), "{:?}", c[2]);
-        assert!(turn() > 0);
+    }
+
+    #[test]
+    fn a_long_text_comes_in_parts_and_as_if_in_one() {
+        let text: Vec<String> = (0..400).map(|i| format!("fn f{i}() {{ let s = \"{i}\"; }} /* {i}")).collect();
+        let job = || Job {
+            key: 0,
+            rank: (0, true, std::cmp::Reverse(0)),
+            what: "rs".into(),
+            lines: text.iter().map(|l| (' ', l.clone())).collect(),
+            done: vec![],
+            new: None,
+            old: None,
+            spent: Duration::ZERO,
+        };
+        let l = Languages::load();
+        let (mut a, mut parts) = (job(), 1);
+        while !l.colour(&mut a) {
+            parts += 1;
+        }
+        let mut b = job();
+        while !l.colour(&mut b) {}
+        assert!(parts > 1 && a.done.len() == 400 && a.done == b.done);
+    }
+
+    #[test]
+    fn what_is_on_the_screen_goes_first() {
+        let rank = |page, seen, turn| (page, seen, std::cmp::Reverse(turn));
+        let mut all = [rank(2, false, 5), rank(1, true, 1), rank(2, true, 7), rank(2, false, 4), rank(2, true, 6)];
+        all.sort_by(|a, b| b.cmp(a));
+        assert_eq!(all.map(|r| r.2.0), [6, 7, 4, 5, 1]);
     }
 
     #[test]

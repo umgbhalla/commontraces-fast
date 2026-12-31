@@ -3,7 +3,7 @@
 use ct_trace::text::one_line;
 use ct_trace::{Body, ChangeKind, FileChange, Link, Picture, Question, Status, Step, What, Who};
 
-use super::code::{colours, paint};
+use super::code::{Ink, colours, paint};
 use super::numbers::{commas, many, size};
 use super::page::{MUST, Page, Right, WHAT, WIDE, came_to, columns, missing, right, start};
 use super::{Line, Look, diff, json, markdown, output};
@@ -120,7 +120,7 @@ fn part(p: &mut Page, what: &str, all: &[&str], from: Option<usize>, digits: usi
         if p.full() {
             return p.leave(all.len() - i);
         }
-        let text = paint(l, ink.as_ref().and_then(|c| c.get(i)), Style::PLAIN, &[], Style::PLAIN);
+        let text = paint(l, ink.get(i), Style::PLAIN, &[], Style::PLAIN);
         for (y, row) in text.split(p.width.saturating_sub(WIDE + gutter)).into_iter().enumerate() {
             let mut t = Text::of(Style::PLAIN, &" ".repeat(WIDE));
             match from.filter(|_| y == 0) {
@@ -128,7 +128,7 @@ fn part(p: &mut Page, what: &str, all: &[&str], from: Option<usize>, digits: usi
                 None => t.pad(Style::PLAIN, WIDE + gutter),
             };
             t.append(&row);
-            p.push(Line { text: t, waits: ink.is_none() });
+            p.push(Line { text: t, waits: ink.waits(i) });
         }
     }
 }
@@ -307,7 +307,8 @@ fn ran(p: &mut Page, step: &Step) {
     }
     let as_failed = Step { status: Status::Failed, what: What::Bookkeeping { kind: String::new() }, ..step.clone() };
     let (first, more, place) = command_line(command, p.look.folder);
-    let mut what = paint(first, shell(&[first]).0.as_ref().and_then(|c| c.first()), Style::PLAIN, &[], Style::PLAIN);
+    let ink = shell(&[first]);
+    let mut what = paint(first, ink.get(0), Style::PLAIN, &[], Style::PLAIN);
     let whole = more == 0 && first == command.trim() && what.width() + WHAT + 20 <= p.width;
     if more > 0 {
         what = what.cut(p.width.min(140).saturating_sub(WHAT + 34).max(20));
@@ -320,6 +321,7 @@ fn ran(p: &mut Page, step: &Step) {
         what.add(QUIET, "  # ").add(QUIET, &one_line(about, 200));
     }
     p.head(if failed { &as_failed } else { step }, (DID, "ran"), what, how);
+    p.waits(ink.waits(0));
     if p.look.open {
         open_ran(p, (command, whole), (folder, about), output, errors);
     } else if failed {
@@ -329,10 +331,8 @@ fn ran(p: &mut Page, step: &Step) {
     }
 }
 
-fn shell(all: &[&str]) -> (Option<super::code::Coloured>, bool) {
-    let ink = colours("sh", all.iter().map(|l| (' ', *l)));
-    let waits = ink.is_none();
-    (ink, waits)
+fn shell(all: &[&str]) -> Ink {
+    colours("sh", all.iter().map(|l| (' ', *l)))
 }
 
 fn open_ran(p: &mut Page, (command, whole): (&str, bool), (folder, about): (&str, &str), output: &Body, errors: &Body) {
@@ -345,13 +345,13 @@ fn open_ran(p: &mut Page, (command, whole): (&str, bool), (folder, about): (&str
     }
     if !whole {
         let all: Vec<&str> = lines(command.trim_end()).map(|l| l.0).collect();
-        let (ink, waits) = shell(&all);
+        let ink = shell(&all);
         for (i, l) in all.iter().enumerate() {
-            let text = paint(l, ink.as_ref().and_then(|c| c.get(i)), Style::PLAIN, &[], Style::PLAIN);
+            let text = paint(l, ink.get(i), Style::PLAIN, &[], Style::PLAIN);
             for (y, row) in text.split(p.width - WIDE - 2).into_iter().enumerate() {
                 let mut t = Text::of(QUIET, if i + y == 0 { "    $ " } else { "      " });
                 t.append(&row);
-                p.push(Line { text: t, waits });
+                p.push(Line { text: t, waits: ink.waits(i) });
             }
         }
         if !output.is_empty() || !errors.is_empty() {

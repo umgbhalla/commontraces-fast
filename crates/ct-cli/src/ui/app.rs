@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ct_trace::{Harness, Homes, SessionInfo, Status, What};
@@ -40,6 +41,7 @@ pub struct App {
     colour: Colours,
     home: String,
     homes: Homes,
+    changed: bool,
     /// To the thread that keeps the notes.
     pen: Sender<Pen>,
     /// The page and the step that a note is being written on.
@@ -73,6 +75,7 @@ impl App {
             colour,
             home: home.into(),
             homes,
+            changed: true,
             pen,
             note_on: None,
             to,
@@ -122,11 +125,23 @@ impl App {
 
     /// Whether code on the screen has no colours yet.
     #[must_use]
-    pub fn waits(&self) -> bool {
-        self.open_page().is_some_and(Page::waits)
+    pub fn misses(&self) -> bool {
+        !self.help && self.open_page().is_some_and(Page::misses)
+    }
+
+    /// Whether anything on the screen may have changed since this was last asked.
+    pub fn is_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Make ready what may be on the screen next. True when there is more to do than there was time for.
+    pub fn look_ahead(&mut self, until: Instant) -> bool {
+        let Some(Screen::Page(p)) = self.screens.last_mut() else { return false };
+        safely(|| p.look_ahead(until)).unwrap_or(false)
     }
 
     pub fn handle(&mut self, msg: Msg) {
+        self.changed |= !matches!(msg, Msg::Colours);
         if let Err(bug) = safely(|| self.take(msg)) {
             self.broke(bug);
         }
@@ -199,6 +214,15 @@ impl App {
                 for s in &mut self.screens {
                     if let Screen::Page(p) = s {
                         p.set_colours(self.colour);
+                    }
+                }
+            }
+            Msg::Colours => {
+                let keys = super::render::code::news();
+                let last = self.screens.len().saturating_sub(1);
+                for (i, s) in self.screens.iter_mut().enumerate() {
+                    if let Screen::Page(p) = s {
+                        self.changed |= p.coloured(&keys) && i == last;
                     }
                 }
             }

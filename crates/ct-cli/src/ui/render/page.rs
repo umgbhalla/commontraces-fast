@@ -76,6 +76,13 @@ impl<'a> Page<'a> {
         self.left += n;
     }
 
+    /// The last line has code without colours.
+    pub fn waits(&mut self, waits: bool) {
+        if let Some(l) = self.out.last_mut() {
+            l.waits |= waits;
+        }
+    }
+
     pub fn push(&mut self, line: impl Into<Line>) {
         if self.full() {
             self.left += 1;

@@ -34,6 +34,8 @@ pub struct Session {
     home: PathBuf,
     /// The session itself, also when this is one of its agents.
     session: String,
+    /// All was given and nothing kept: when the file grows it is read again.
+    given: bool,
     /// When it was last asked whether its process is at work.
     looked: Instant,
 }
@@ -55,6 +57,7 @@ impl Session {
             built,
             home: homes.claude.clone(),
             session,
+            given: false,
             looked: Instant::now(),
         })
     }
@@ -98,6 +101,8 @@ impl Session {
             in_threads(log, end, chunks, threads, built).map_err(|e| format!("{}: {e}", self.file.display()))?;
         }
         (self.read_to, self.seen) = (end, size);
+        // it grew by doubling, and can be tens of MB
+        self.built.steps.shrink_to_fit();
         Ok(())
     }
 
@@ -139,7 +144,7 @@ impl Session {
     fn again(&mut self) -> Result<Part> {
         self.log = File::open(&self.file).map_err(|e| self.trouble(&e))?;
         let meta = self.log.metadata().map_err(|e| self.trouble(&e))?;
-        self.inode = meta.ino();
+        (self.inode, self.given) = (meta.ino(), false);
         self.all(meta.len())?;
         self.settle();
         Ok(self.more(0))
@@ -197,7 +202,15 @@ impl Trace for Session {
         self.settle();
         let b = &mut self.built;
         b.low = b.steps.len();
-        give(Part::All { steps: b.steps.clone(), turns: b.turns.clone(), totals: b.totals() });
+        // a long session is large, so there are two of it only while it is written to
+        self.given = self.info.status != Status::Running;
+        let steps = if self.given { std::mem::take(&mut b.steps) } else { b.steps.clone() };
+        give(Part::All { steps, turns: b.turns.clone(), totals: b.totals() });
+        if self.given {
+            let empty = self.fresh();
+            let was = std::mem::replace(&mut self.built, empty);
+            (self.built.model, self.built.unknown) = (was.model, was.unknown);
+        }
         Ok(())
     }
 
@@ -215,7 +228,7 @@ impl Trace for Session {
             let from = self.built.low.min(self.built.steps.len());
             return Ok(Some(self.more(from)));
         }
-        if meta.ino() != self.inode || meta.len() < self.read_to {
+        if self.given || meta.ino() != self.inode || meta.len() < self.read_to {
             return self.again().map(Some);
         }
         self.seen = meta.len();

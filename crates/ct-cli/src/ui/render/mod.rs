@@ -14,7 +14,6 @@ mod page;
 
 use ct_trace::{Status, Step, Turn, What, Who};
 
-pub use code::turn as colours_turn;
 pub use numbers::{commas, many, money, size, tokens, took};
 
 use crate::viewer::text::{Style, Text};
@@ -37,7 +36,7 @@ pub struct Look<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pub text: Text,
-    /// It has code that has no colours yet. The step is worth drawing again when colours_turn() is another number.
+    /// It has code that has no colours yet. code::news() says when the step is worth drawing again.
     pub waits: bool,
 }
 

@@ -53,7 +53,7 @@ pub fn draw(page: &mut Page, file: &FileChange, most: Option<usize>) {
             '-' => (Style::REMOVED, Style::REMOVED_WORD, Style::BAD.and(Style::BOLD).and(Style::REMOVED)),
             _ => (Style::PLAIN, Style::PLAIN, Style::PLAIN),
         };
-        let code = paint(row.line, ink.as_ref().and_then(|c| c.get(i)), base, &row.marks, word);
+        let code = paint(row.line, ink.get(i), base, &row.marks, word);
         let room = page.width.saturating_sub(WIDE + gutter.width + 2).max(2);
         let parts = if most.is_some() { vec![code.cut(room)] } else { code.split(room) };
         for (n, part) in parts.iter().enumerate() {
@@ -64,7 +64,7 @@ pub fn draw(page: &mut Page, file: &FileChange, most: Option<usize>) {
             if row.sign != ' ' {
                 t.pad(base, page.edge());
             }
-            page.push(Line { text: t, waits: ink.is_none() });
+            page.push(Line { text: t, waits: ink.waits(i) });
         }
     }
     if shown < all.len() {

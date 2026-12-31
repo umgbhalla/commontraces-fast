@@ -26,6 +26,8 @@ pub enum Msg {
     Page(u64, Box<Answer>),
     /// Whether the terminal's background is dark.
     Dark(bool),
+    /// Some code has its colours now.
+    Colours,
     /// The terminal is gone, or a signal said to stop.
     Stop,
 }

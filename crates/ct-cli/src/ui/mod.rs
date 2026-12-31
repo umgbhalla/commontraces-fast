@@ -12,7 +12,7 @@ pub mod page;
 pub mod render;
 pub mod review;
 
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use ct_trace::Homes;
@@ -27,8 +27,10 @@ use crate::viewer::text::{Colours, Depth};
 
 /// Ages are shown to the minute.
 const AGES: Duration = Duration::from_secs(20);
-/// How soon to look for the colours of code that is on the screen without them.
-const COLOURS: Duration = Duration::from_millis(20);
+/// How long a page waits for the colours of its code, so that it is painted once.
+const HOLD: Duration = Duration::from_millis(8);
+/// How long to get ready what may be on the screen next, before looking for a key.
+const SLICE: Duration = Duration::from_micros(1500);
 /// How long the first screen waits for something to show.
 const FIRST: Duration = Duration::from_millis(90);
 
@@ -164,32 +166,63 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     })?;
     let colours = Colours::of(|n| env.var(n));
     input(to.clone(), colours.dark.is_none() && matches!(colours.depth, Depth::Many | Depth::All));
+    let coloured = to.clone();
+    render::code::tell(move || {
+        let _ = coloured.send(Msg::Colours);
+    });
     let mut app = App::new(homes, pen, &env.home, to, term::size(), colours);
     let mut shows_list = true;
-    let mut wait = FIRST;
+    // since when something has changed that isn't on the screen, and when to paint without that
+    let (mut since, mut tick) = (None, began + FIRST);
+    let mut ahead = false;
+    // keys that come faster than they are answered don't wait for colours
+    let mut hurry = false;
     while !app.ended {
-        match from.recv_timeout(wait) {
-            Ok(msg) => {
-                app.handle(msg);
-                from.try_iter().for_each(|m| app.handle(m));
+        let now_is = Instant::now();
+        let msg = if ahead && since.is_none() {
+            match from.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ahead = app.look_ahead(now_is + SLICE);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => break,
+                Ok(msg) => Some(msg),
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        } else {
+            match from.recv_timeout(tick.saturating_duration_since(now_is)) {
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Ok(msg) => Some(msg),
+            }
+        };
+        if let Some(msg) = msg {
+            let mut keys = usize::from(matches!(msg, Msg::Input(_)));
+            app.handle(msg);
+            for m in from.try_iter() {
+                keys += usize::from(matches!(m, Msg::Input(_)));
+                app.handle(m);
+            }
+            hurry |= keys > 1;
+            if !app.is_changed() && since.is_none() {
+                // colours of what is near the screen
+                ahead = true;
+                continue;
+            }
         }
+        let first = *since.get_or_insert_with(Instant::now);
         // the first screen has everything on it, when that takes no longer than a person would notice
-        let left = FIRST.saturating_sub(began.elapsed());
-        if !app.is_ready() && !left.is_zero() && !app.ended {
-            wait = left;
+        if !app.is_ready() && began.elapsed() < FIRST && !app.ended {
+            tick = began + FIRST;
             continue;
         }
-        screen.show(app.frame(now()));
-        wait = if app.waits() {
-            COLOURS
-        } else if app.is_at_work() {
-            Duration::from_secs(1)
-        } else {
-            AGES
-        };
+        let frame = app.frame(now());
+        if app.misses() && !hurry && first.elapsed() < HOLD && !app.ended {
+            tick = first + HOLD;
+            continue;
+        }
+        screen.show(frame);
+        (since, ahead, hurry) = (None, true, false);
+        tick = Instant::now() + if app.is_at_work() { Duration::from_secs(1) } else { AGES };
         if shows_list != app.shows_list() {
             shows_list = !shows_list;
             for l in &listers {

@@ -303,9 +303,9 @@ impl Draw<'_> {
         let Some((what, code)) = self.code.take() else { return };
         let all: Vec<&str> = lines(code.strip_suffix('\n').unwrap_or(&code)).map(|l| l.0).collect();
         let ink = (!what.is_empty()).then(|| colours(&what, all.iter().map(|l| (' ', *l))));
-        let waits = matches!(ink, Some(None));
         for (i, l) in all.iter().enumerate() {
-            let runs = ink.as_ref().and_then(Option::as_ref).and_then(|c| c.get(i));
+            let runs = ink.as_ref().and_then(|c| c.get(i));
+            let waits = ink.as_ref().is_some_and(|c| c.waits(i));
             for t in paint(l, runs, Style::PLAIN, &[], Style::PLAIN).split(self.room() - 2) {
                 let mut text = Text::of(Style::PLAIN, "  ");
                 text.append(&t);

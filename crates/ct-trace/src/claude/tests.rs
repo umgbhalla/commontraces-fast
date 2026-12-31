@@ -308,7 +308,8 @@ fn a_session_that_goes_on() {
     let (first, second) = more.split_at(more.len() - 20);
     file.write_all(first.as_bytes()).unwrap();
     let Some(Part::More { from, steps: new, .. }) = t.follow().unwrap() else { panic!() };
-    assert_eq!((from, new.len(), new[0].status), (1, 1, Status::Done));
+    // it wasn't running, so the first news has everything
+    assert_eq!((from, new.len(), new[1].status), (0, 2, Status::Done));
     steps.truncate(from);
     steps.extend(new);
     assert_eq!(t.follow().unwrap(), None);
@@ -318,6 +319,27 @@ fn a_session_that_goes_on() {
     steps.extend(new);
     let (again, _) = all(home.open().as_mut());
     assert_eq!(steps, again);
+}
+
+/// What is given first isn't kept, so the first thing that is written after it has everything read again.
+#[test]
+fn one_that_is_not_running_is_handed_over_and_still_followed() {
+    let home = Home::new();
+    let path = home.session(&[prompt(1, 0, "go"), call(2, 1, "t1", "Bash", json!({"command": "ls"}))]);
+    let mut t = home.open();
+    let (mut steps, _) = all(t.as_mut());
+    let mut file = fs::File::options().append(true).open(&path).unwrap();
+    for (n, from_start) in [(3, true), (4, false), (5, false)] {
+        assert_eq!(t.follow().unwrap(), None);
+        file.write_all(text(&[answer(n, n - 1, said("ok"))]).as_bytes()).unwrap();
+        let Some(Part::More { from, steps: new, .. }) = t.follow().unwrap() else { panic!() };
+        assert_eq!(from == 0, from_start);
+        steps.truncate(from);
+        steps.extend(new);
+        assert_eq!(steps, all(home.open().as_mut()).0);
+        // one step can still be asked for
+        assert_eq!(t.full(&steps[1]).unwrap().id, steps[1].id);
+    }
 }
 
 #[test]

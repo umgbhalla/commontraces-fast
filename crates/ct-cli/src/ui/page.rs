@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use ct_trace::text::has;
 use ct_trace::{Part, Picture, SessionInfo, Status, Step, Totals, Turn, What, Who};
@@ -102,6 +103,16 @@ fn is(step: &Step, kind: Kind) -> bool {
     }
 }
 
+/// The languages of the code in a step, by the ends of their files' names.
+fn languages(step: &Step) -> impl Iterator<Item = &str> {
+    let (files, shell) = match &step.what {
+        What::Edited { files, .. } => (files.as_slice(), None),
+        What::Ran { .. } => (&[][..], Some("sh")),
+        _ => (&[][..], None),
+    };
+    files.iter().map(|f| f.path.rsplit(['/', '.']).next().unwrap_or("")).chain(shell)
+}
+
 /// Whether a step is hidden until everything is asked for: it says nothing to a person.
 fn is_quiet(step: &Step) -> bool {
     match &step.what {
@@ -143,13 +154,26 @@ pub struct Page {
     drawn: HashMap<usize, Rc<Vec<Arc<str>>>>,
     /// The same with the empty line above it, when it has one.
     lines: HashMap<usize, Rc<Vec<Arc<str>>>>,
-    /// The steps with code that has no colours yet, and how far the colours were then.
-    waiting: HashSet<usize>,
+    /// The steps with code that has no colours yet: the first such line, and the texts it is about.
+    waiting: HashMap<usize, (usize, Vec<u64>)>,
+    /// The first and the last step on the screen, by their places in shown, and what was at the top then.
+    sight: (usize, usize),
+    was_at: (usize, usize),
+    /// Which way the screen last moved.
+    went_down: bool,
+    /// Whether code on the screen has no colours yet.
+    misses: bool,
+    /// How many steps of each language were drawn to make it ready, and how far from the screen they were looked for.
+    warmed: HashMap<String, usize>,
+    warm_to: usize,
+    /// Where the keys that go to a kind of step lead, from the picked one of so many.
+    leads: ((usize, usize), Vec<usize>),
+    /// Whether this slice of looking ahead has drawn anything: each does, so that it comes to an end.
+    has_drawn: bool,
     /// The first line of each drawn step that has the words that are looked for.
     hits: HashMap<usize, usize>,
     /// The step whose line with the words is to be shown when all of it is there.
     reveal: Option<String>,
-    colours_turn: u64,
     /// Columns, rows, and the first column on the screen.
     area: (usize, usize, usize),
     colour: Colours,
@@ -199,10 +223,17 @@ impl Page {
             open: HashSet::new(),
             drawn: HashMap::new(),
             lines: HashMap::new(),
-            waiting: HashSet::new(),
+            waiting: HashMap::new(),
+            sight: (0, 0),
+            was_at: (0, 0),
+            went_down: true,
+            misses: false,
+            warmed: HashMap::new(),
+            warm_to: 0,
+            leads: ((usize::MAX, 0), vec![]),
+            has_drawn: false,
             hits: HashMap::new(),
             reveal: None,
-            colours_turn: 0,
             area: (80, 20, 0),
             colour,
             home: home.into(),
@@ -311,6 +342,8 @@ impl Page {
             Part::End { steps, turns } => (self.steps, self.turns) = (steps, turns),
             Part::All { steps, turns, totals } => {
                 (self.steps, self.turns, self.totals, self.state) = (steps, turns, totals, State::Ready);
+                self.warm_to = 0;
+                self.leads.0.1 = 0;
             }
             Part::More { from, steps, turns, totals } => {
                 self.steps.truncate(from);
@@ -318,7 +351,7 @@ impl Page {
                 (self.turns, self.totals) = (turns, totals);
                 self.drawn.retain(|i, _| *i < from);
                 self.lines.retain(|i, _| *i < from);
-                self.waiting.retain(|i| *i < from);
+                self.waiting.retain(|i, _| *i < from);
                 self.hits.retain(|i, _| *i < from);
                 self.own.retain(|i, _| *i < from);
                 let (picked, top) = (self.place_of(self.picked), self.place_of(self.top.0));
@@ -666,13 +699,6 @@ impl Page {
             let at_work = self.drawn.keys().filter(|i| steps.get(**i).is_some_and(|s| s.status == Status::Running));
             at_work.copied().collect::<Vec<_>>().into_iter().for_each(|i| self.forget(i));
         }
-        let turn = render::colours_turn();
-        if turn != self.colours_turn {
-            self.colours_turn = turn;
-            for i in std::mem::take(&mut self.waiting) {
-                self.forget(i);
-            }
-        }
         if self.lines.len() > 4000 {
             self.forget_all();
         }
@@ -697,6 +723,7 @@ impl Page {
         self.drawn.remove(&i);
         self.lines.remove(&i);
         self.hits.remove(&i);
+        self.waiting.remove(&i);
         if let Some(next) = self.shown.get(self.shown.partition_point(|s| *s <= i)) {
             self.lines.remove(next);
         }
@@ -707,10 +734,101 @@ impl Page {
         self.forget_all();
     }
 
-    /// Whether code that was drawn has no colours yet.
+    /// Whether code on the screen has no colours yet.
     #[must_use]
-    pub fn waits(&self) -> bool {
-        !self.waiting.is_empty()
+    pub fn misses(&self) -> bool {
+        self.misses
+    }
+
+    /// These texts have colours now. True when that changes what is on the screen.
+    pub fn coloured(&mut self, keys: &[u64]) -> bool {
+        let is_theirs = |w: &(&usize, &(usize, Vec<u64>))| w.1.1.iter().any(|k| keys.contains(k));
+        let theirs: Vec<usize> = self.waiting.iter().filter(is_theirs).map(|w| *w.0).collect();
+        let (first, last) = self.sight;
+        let mut seen = false;
+        for i in theirs {
+            let at = self.shown.partition_point(|s| *s < i);
+            seen |= (first..=last).contains(&at) && self.shown.get(at) == Some(&i);
+            self.forget(i);
+        }
+        seen
+    }
+
+    /// Draw what may be on the screen next, so that it is there with its colours. True when the time was too short
+    /// for all of it.
+    pub fn look_ahead(&mut self, until: Instant) -> bool {
+        self.has_drawn = false;
+        render::code::ahead(|| self.draw_ahead(until))
+    }
+
+    fn draw_ahead(&mut self, until: Instant) -> bool {
+        /// How far to look for something, in steps.
+        const FAR: usize = 3000;
+        if self.raw.is_some() || self.shown.is_empty() {
+            return false;
+        }
+        let n = self.shown.len();
+        let (first, last) = (self.sight.0.min(n - 1), self.sight.1.min(n - 1));
+        // two screens the way it last went, then two the other way
+        for down in [self.went_down, !self.went_down] {
+            let from = if down { last + 1 } else { first };
+            if !self.draw_from(from, down, 2, until) {
+                return true;
+            }
+        }
+        if self.leads.0 != (self.picked, n) {
+            let mut leads = vec![];
+            for kind in [Kind::Edit, Kind::Failure, Kind::Prompt] {
+                let fits = |at: &usize| is(&self.steps[self.shown[*at]], kind);
+                leads.extend((self.picked + 1..n.min(self.picked + FAR)).find(fits));
+                leads.extend((self.picked.saturating_sub(FAR)..self.picked.min(n)).rev().find(fits));
+            }
+            self.leads = ((self.picked, n), leads);
+        }
+        for at in self.leads.1.clone() {
+            if !self.draw_from(at, true, 1, until) {
+                return true;
+            }
+        }
+        // the first lines of a language take long, so some of each are done before they are needed
+        while self.warm_to < FAR.min(n) {
+            let d = self.warm_to;
+            for at in [first.checked_sub(d + 1), Some(last + d + 1).filter(|at| *at < n)].into_iter().flatten() {
+                let i = self.shown[at];
+                let new = languages(&self.steps[i]).filter(|l| self.warmed.get(*l).is_none_or(|n| *n < 4));
+                let new: Vec<String> = new.map(str::to_owned).collect();
+                if new.is_empty() {
+                    continue;
+                }
+                if !self.drawn.contains_key(&i) {
+                    if !self.has_time(until) {
+                        return true;
+                    }
+                    self.drawn(i);
+                }
+                new.into_iter().for_each(|l| *self.warmed.entry(l).or_default() += 1);
+            }
+            self.warm_to += 1;
+        }
+        false
+    }
+
+    fn has_time(&mut self, until: Instant) -> bool {
+        !std::mem::replace(&mut self.has_drawn, true) || Instant::now() < until
+    }
+
+    /// Draw so many screens from a step on, or up from the one before it. False when there was no time for all.
+    fn draw_from(&mut self, from: usize, down: bool, screens: usize, until: Instant) -> bool {
+        let (mut at, mut left) = (from, (screens * self.area.1) as isize);
+        while left > 0 && if down { at < self.shown.len() } else { at > 0 } {
+            at -= usize::from(!down);
+            if !self.lines.contains_key(&self.shown[at]) && !self.has_time(until) {
+                return false;
+            }
+            left -= self.lines(at).len() as isize;
+            at += usize::from(down);
+        }
+        true
     }
 
     fn drawn(&mut self, i: usize) -> Rc<Vec<Arc<str>>> {
@@ -739,8 +857,9 @@ impl Page {
         if let Some(note) = self.notes.get(&step.id) {
             drawn.extend(note_lines(note, look.width));
         }
-        if drawn.iter().any(|l| l.waits) {
-            self.waiting.insert(i);
+        let missed = render::code::missed();
+        if let Some(first) = drawn.iter().position(|l| l.waits) {
+            self.waiting.insert(i, (first, missed));
         }
         let words = self.words.to_lowercase();
         let mut hit = None;
@@ -1133,17 +1252,34 @@ impl Page {
                 .collect();
         }
         let mut out = Vec::with_capacity(height);
+        self.misses = false;
         if self.shown.is_empty() {
             return out;
         }
         self.top.0 = self.top.0.min(self.shown.len() - 1);
         let (mut at, mut skip) = self.top;
+        let mut wanted = vec![];
         while out.len() < height && at < self.shown.len() {
             let lines = self.lines(at);
+            let i = self.shown[at];
+            if let Some((first, keys)) = self.waiting.get(&i) {
+                // the empty line above it counts too
+                let first = first + lines.len() - self.drawn.get(&i).map_or(lines.len(), |d| d.len());
+                self.misses |= (skip..skip + height - out.len()).contains(&first) || first < skip;
+                wanted.extend_from_slice(keys);
+            }
             for l in lines.iter().skip(skip).take(height - out.len()) {
                 out.push((at == self.picked && !l.is_empty(), Arc::clone(l)));
             }
             (at, skip) = (at + 1, 0);
+        }
+        self.sight = (self.top.0, at.saturating_sub(1));
+        if self.top != self.was_at {
+            self.went_down = self.top > self.was_at;
+            self.was_at = self.top;
+            render::code::want(&wanted);
+        } else if !wanted.is_empty() {
+            render::code::want(&wanted);
         }
         out
     }
@@ -1330,6 +1466,23 @@ mod tests {
         assert!(p.step().is_none());
         p.show_only(Only::All);
         assert_eq!(picked(&p), at);
+    }
+
+    #[test]
+    fn looking_ahead_comes_to_an_end_and_moves_nothing() {
+        let mut p = page(400);
+        p.end(true);
+        let before = (p.top, p.picked, p.rows());
+        let cached = p.lines.len();
+        // even with no time at all
+        let slices = (0..5000).take_while(|_| p.look_ahead(Instant::now())).count();
+        assert!(slices < 4999 && p.lines.len() > cached, "{slices}");
+        assert!(before == (p.top, p.picked, p.rows()) && !p.look_ahead(Instant::now()));
+        // the page before is there already
+        let cached = p.lines.len();
+        p.page(-1);
+        p.rows();
+        assert_eq!(p.lines.len(), cached);
     }
 
     #[test]
