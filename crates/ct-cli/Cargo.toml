@@ -13,7 +13,16 @@ name = "ct"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+clap.workspace = true
 ct-core.workspace = true
+jiff.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

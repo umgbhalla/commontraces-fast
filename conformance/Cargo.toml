@@ -17,6 +17,8 @@ ct-gitleaks.workspace = true
 ct-cli.workspace = true
 
 [dev-dependencies]
+jiff.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

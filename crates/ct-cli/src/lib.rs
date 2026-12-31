@@ -1,1 +1,12 @@
-//! ct.
+//! ct: find your agent traces, scrub them on your own machine, and share them.
+//!
+//! It lives beside the Python cli and writes nothing of the Python's: see env::Env.
+
+pub mod config;
+pub mod env;
+pub mod folders;
+pub mod sources;
+pub mod sqlite;
+
+/// This program's own version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
