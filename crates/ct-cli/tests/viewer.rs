@@ -412,8 +412,14 @@ fn a_second_start_shows_what_is_there_now() {
     let mut v = Viewer::start(home.path(), 160, 40);
     let s = v.has(" 30 sessions   live"); // before that the count is of last time, and it says so
     assert!(!s.contains("task number 3 ") && s.contains("task number 5 "), "{s}");
-    let s = v.until("titles", |s| ["changed number 4", "new number 99", "task number 0"].iter().all(|t| s.contains(t)));
-    assert!(s.find("changed number 4") < s.find("new number 99") && s.find("new number 99") < s.find("task number 0"));
+    let s = v.until("titles", |s| {
+        ["changed number 4", "new number 99", "task number 0"].iter().all(|t| s.contains(t))
+            && !s.contains("task number 4 ")
+    });
+    assert!(
+        s.find("changed number 4") < s.find("new number 99") && s.find("new number 99") < s.find("task number 0"),
+        "{s}"
+    );
     v.keys("q");
     v.ends();
 }
