@@ -65,6 +65,7 @@ impl Viewer {
             .env("TZ", "UTC")
             .env("TERM", "xterm-256color")
             .env("COMMONTRACES_OFFLINE", "1")
+            .env("CT_VIEWER", "old")
             .envs(vars.iter().copied())
             .current_dir(home)
             .stdin(end())

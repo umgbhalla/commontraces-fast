@@ -1,0 +1,725 @@
+//! What is on the screen, and what each key does. It reads no files: the threads in load.rs do.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ct_trace::{Harness, Homes, SessionInfo, Status, What};
+
+use super::list::{List, Scope, Store, model, title};
+use super::load::{self, Ask, Msg};
+use super::page::{Kind, Page, State, pictures};
+use super::render::{count, took};
+use crate::guard::safely;
+use crate::viewer::term::{Frame, Moving};
+use crate::viewer::text::{Style, Text};
+
+const ABOVE: usize = 2;
+const BELOW: usize = 1;
+/// From this many columns on, the turns are beside the steps.
+const WIDE: usize = 110;
+
+enum Screen {
+    List(List),
+    Page(Box<Page>),
+}
+
+/// A line that is being typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Typing {
+    Filter,
+    Words,
+}
+
+pub struct App {
+    size: (usize, usize),
+    colour: bool,
+    home: String,
+    homes: Homes,
+    to: Sender<Msg>,
+    pub store: Store,
+    trouble: BTreeMap<&'static str, Vec<String>>,
+    /// The harnesses that have been looked for on the disk.
+    looked: Vec<Harness>,
+    /// The list, and what was opened from it, the last one on the screen.
+    screens: Vec<Screen>,
+    pages: u64,
+    typing: Option<(Typing, String)>,
+    help: bool,
+    note: Option<String>,
+    pub ended: bool,
+}
+
+impl App {
+    #[must_use]
+    pub fn new(homes: Homes, home: &str, to: Sender<Msg>, size: (usize, usize), colour: bool) -> App {
+        App {
+            size,
+            colour,
+            home: home.into(),
+            homes,
+            to,
+            store: Store::default(),
+            trouble: BTreeMap::new(),
+            looked: vec![],
+            screens: vec![Screen::List(List::default())],
+            pages: 0,
+            typing: None,
+            help: false,
+            note: None,
+            ended: false,
+        }
+    }
+
+    /// Whether everything has been looked for once.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.looked.len() == 2
+    }
+
+    #[must_use]
+    pub fn shows_list(&self) -> bool {
+        matches!(self.screens.last(), Some(Screen::List(_)))
+    }
+
+    /// The page on the screen, for tests and measuring.
+    #[must_use]
+    pub fn open_page(&self) -> Option<&Page> {
+        match self.screens.last() {
+            Some(Screen::Page(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn handle(&mut self, msg: Msg) {
+        if let Err(bug) = safely(|| self.take(msg)) {
+            self.broke(bug);
+        }
+    }
+
+    /// A bug costs the session that is open.
+    fn broke(&mut self, bug: String) {
+        if let Some(Screen::Page(p)) = self.screens.last_mut() {
+            (p.steps, p.turns) = (vec![], vec![]);
+            let info = Arc::clone(&p.info);
+            let ask = std::sync::mpsc::channel().0;
+            **p = Page::new(p.number, info, ask, &self.home, self.colour);
+            p.state = State::Failed(bug);
+        } else {
+            self.note = Some(bug);
+        }
+    }
+
+    fn take(&mut self, msg: Msg) {
+        match msg {
+            Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
+            Msg::Input(Event::Paste(s)) => {
+                if let Some((_, text)) = &mut self.typing {
+                    text.extend(s.chars().map(|c| if c.is_control() { ' ' } else { c }));
+                    self.typed();
+                }
+            }
+            Msg::Input(Event::Resize(columns, rows)) => self.size = (columns.into(), rows.into()),
+            Msg::Input(Event::Mouse(m)) => self.mouse(m.kind, usize::from(m.column), usize::from(m.row)),
+            Msg::Input(_) => {}
+            Msg::Listed(harness, listed, looked) => {
+                self.trouble.insert(harness.name(), listed.trouble);
+                if looked && !self.looked.contains(&harness) {
+                    self.looked.push(harness);
+                }
+                self.store.put(harness, listed.sessions);
+            }
+            Msg::Page(number, answer) => {
+                let page = self.screens.iter_mut().find_map(|s| match s {
+                    Screen::Page(p) if p.number == number => Some(p),
+                    _ => None,
+                });
+                if let Some(said) = page.and_then(|p| p.take(*answer)) {
+                    self.note = Some(said);
+                }
+            }
+            Msg::Stop => self.ended = true,
+        }
+    }
+
+    fn open(&mut self, info: &Arc<SessionInfo>) {
+        self.tell_shown(false);
+        self.pages += 1;
+        let ask = load::open(&self.homes, info, self.pages, &self.to);
+        let page = Page::new(self.pages, Arc::clone(info), ask, &self.home, self.colour);
+        self.screens.push(Screen::Page(page.into()));
+    }
+
+    fn tell_shown(&self, shown: bool) {
+        if let Some(Screen::Page(p)) = self.screens.last() {
+            p.ask(Ask::Shown(shown));
+        }
+    }
+
+    fn close(&mut self) {
+        if self.screens.len() > 1 {
+            // a long session takes a while to be forgotten
+            if let Some(Screen::Page(p)) = self.screens.pop() {
+                let Page { steps, .. } = *p;
+                std::thread::spawn(move || drop(steps));
+            }
+            self.tell_shown(true);
+        } else {
+            self.ended = true;
+        }
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, column: usize, row: usize) {
+        if self.help {
+            return;
+        }
+        let left = self.left();
+        let line = row.checked_sub(ABOVE).filter(|_| row + BELOW < self.size.1);
+        match (self.screens.last_mut(), kind) {
+            (Some(Screen::List(l)), MouseEventKind::ScrollDown) => l.step(3),
+            (Some(Screen::List(l)), MouseEventKind::ScrollUp) => l.step(-3),
+            (Some(Screen::List(l)), MouseEventKind::Down(MouseButton::Left)) => {
+                let before = l.picked;
+                if line.is_some_and(|r| l.click(r)) && l.picked == before {
+                    self.enter();
+                }
+            }
+            (Some(Screen::Page(p)), MouseEventKind::ScrollDown) => p.scroll(3),
+            (Some(Screen::Page(p)), MouseEventKind::ScrollUp) => p.scroll(-3),
+            (Some(Screen::Page(p)), MouseEventKind::Down(MouseButton::Left)) => {
+                let Some(row) = line else { return };
+                if column < left {
+                    let first = first_turn(p, self.size.1.saturating_sub(ABOVE + BELOW));
+                    p.go_turn(first + row);
+                    return;
+                }
+                let before = p.at();
+                p.click(row);
+                if p.at() == before {
+                    self.enter();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent) {
+        self.note = None;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.ended = true;
+        } else if self.help {
+            self.help = false;
+        } else if self.typing.is_some() {
+            self.type_key(k.code, ctrl);
+        } else if ctrl {
+            match k.code {
+                KeyCode::Char('d') => self.move_page(1),
+                KeyCode::Char('u') => self.move_page(-1),
+                _ => {}
+            }
+        } else if k.code == KeyCode::Char('?') {
+            self.help = true;
+        } else if self.shows_list() {
+            self.list_key(k.code);
+        } else {
+            self.page_key(k.code);
+        }
+    }
+
+    fn move_page(&mut self, by: isize) {
+        match self.screens.last_mut() {
+            Some(Screen::List(l)) => l.page(by),
+            Some(Screen::Page(p)) => p.page(by),
+            None => {}
+        }
+    }
+
+    fn type_key(&mut self, code: KeyCode, ctrl: bool) {
+        let Some((what, mut text)) = self.typing.take() else { return };
+        match code {
+            KeyCode::Enter => return self.end_typing(what, text),
+            KeyCode::Esc => {
+                if what == Typing::Filter {
+                    self.set_filter(String::new());
+                }
+                return;
+            }
+            KeyCode::Up | KeyCode::Down if what == Typing::Filter => {
+                if let Some(Screen::List(l)) = self.screens.last_mut() {
+                    l.step(if code == KeyCode::Up { -1 } else { 1 });
+                }
+            }
+            KeyCode::Char('u') if ctrl => text.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let end = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                text.truncate(end);
+            }
+            KeyCode::Char(c) if !ctrl => text.push(c),
+            KeyCode::Backspace if text.is_empty() => return,
+            KeyCode::Backspace => drop(text.pop()),
+            _ => {}
+        }
+        self.typing = Some((what, text));
+        self.typed();
+    }
+
+    fn typed(&mut self) {
+        if let Some((Typing::Filter, text)) = &self.typing {
+            self.set_filter(text.clone());
+        }
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        if let Some(Screen::List(l)) = self.screens.last_mut() {
+            l.filter = filter;
+        }
+    }
+
+    fn end_typing(&mut self, what: Typing, text: String) {
+        if let (Typing::Words, Some(Screen::Page(p))) = (what, self.screens.last_mut())
+            && !p.look_for(text)
+        {
+            self.note = Some("nothing in this session has these words".into());
+        }
+    }
+
+    fn list_key(&mut self, code: KeyCode) {
+        let deep = self.screens.len() > 1;
+        let Some(Screen::List(l)) = self.screens.last_mut() else { return };
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => l.step(1),
+            KeyCode::Up | KeyCode::Char('k') => l.step(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => l.page(1),
+            KeyCode::PageUp | KeyCode::Char('b') => l.page(-1),
+            KeyCode::Home | KeyCode::Char('g') => l.step(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => l.step(isize::MAX / 2),
+            KeyCode::Char('/') => self.typing = Some((Typing::Filter, l.filter.clone())),
+            KeyCode::Char('a') if !deep => {
+                l.scope = if l.scope == Scope::Main { Scope::All } else { Scope::Main };
+                l.picked = 0;
+            }
+            KeyCode::Char('s') => self.agents_of_picked(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
+            KeyCode::Esc if !l.filter.is_empty() => l.filter.clear(),
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') if deep => self.close(),
+            KeyCode::Char('q') => self.close(),
+            _ => {}
+        }
+    }
+
+    /// List the sessions that the picked one started, or the open one.
+    fn agents_of_picked(&mut self) {
+        let id = match self.screens.last() {
+            Some(Screen::List(l)) => l.session().map(|s| s.id.clone()),
+            Some(Screen::Page(p)) => Some(p.info.id.clone()),
+            None => None,
+        };
+        let Some(id) = id else { return };
+        if self.store.children(&id).is_empty() {
+            self.note = Some("it started no agents".into());
+        } else {
+            self.list_of(id, None);
+        }
+    }
+
+    fn list_of(&mut self, id: String, run: Option<String>) {
+        self.tell_shown(false);
+        self.screens.push(Screen::List(List::of(Scope::Of(id, run))));
+    }
+
+    fn page_key(&mut self, code: KeyCode) {
+        let Some(Screen::Page(p)) = self.screens.last_mut() else { return };
+        let jump = match code {
+            KeyCode::Char(']') => Some((Kind::Prompt, true)),
+            KeyCode::Char('[') => Some((Kind::Prompt, false)),
+            KeyCode::Char('e') => Some((Kind::Edit, true)),
+            KeyCode::Char('E') => Some((Kind::Edit, false)),
+            KeyCode::Char('f') => Some((Kind::Failure, true)),
+            KeyCode::Char('F') => Some((Kind::Failure, false)),
+            KeyCode::Char('a') => Some((Kind::Agent, true)),
+            KeyCode::Char('A') => Some((Kind::Agent, false)),
+            _ => None,
+        };
+        if let Some((kind, down)) = jump {
+            if !p.jump(kind, down) {
+                let what = match kind {
+                    Kind::Prompt => "prompt",
+                    Kind::Edit => "edit",
+                    Kind::Failure => "failure",
+                    Kind::Agent => "agent",
+                };
+                self.note = Some(format!("no {what} {} here", if down { "after" } else { "before" }));
+            }
+            return;
+        }
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => p.walk(true),
+            KeyCode::Up | KeyCode::Char('k') => p.walk(false),
+            KeyCode::PageDown | KeyCode::Char(' ') => p.page(1),
+            KeyCode::PageUp | KeyCode::Char('b') => p.page(-1),
+            KeyCode::Home | KeyCode::Char('g') => p.end(false),
+            KeyCode::End | KeyCode::Char('G') => p.end(true),
+            KeyCode::Char('J') => p.go_turn(p.turn() + 1),
+            KeyCode::Char('K') => p.go_turn(p.turn().saturating_sub(1)),
+            KeyCode::Char('o') => p.toggle(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
+            KeyCode::Char('r') => p.ask_raw(),
+            KeyCode::Char('.') => p.toggle_everything(),
+            KeyCode::Char('i') => match p.step().filter(|s| !pictures(s).is_empty()).cloned() {
+                Some(s) => p.ask(Ask::Picture(s, 0)),
+                None => self.note = Some("there is no picture in this step".into()),
+            },
+            KeyCode::Char('s') => self.agents_of_picked(),
+            KeyCode::Char('/') => self.typing = Some((Typing::Words, String::new())),
+            KeyCode::Char('n') => found(p.next_found(true), &mut self.note),
+            KeyCode::Char('N') => found(p.next_found(false), &mut self.note),
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('q' | 'h') => {
+                let over = p.back();
+                if !over {
+                    self.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Open what is picked: a session, an agent, or more of a step.
+    fn enter(&mut self) {
+        let step = match self.screens.last() {
+            Some(Screen::List(l)) => {
+                if let Some(s) = l.session().cloned() {
+                    self.open(&s);
+                }
+                return;
+            }
+            Some(Screen::Page(p)) if !p.is_raw() => p.step().map(|s| (p.info.id.clone(), s.what.clone())),
+            _ => None,
+        };
+        match step {
+            Some((_, What::Agent { sessions, .. })) if !sessions.is_empty() => {
+                let known: Vec<_> = sessions.iter().filter_map(|id| self.store.get(id)).cloned().collect();
+                match known.as_slice() {
+                    [] => self.toggle(),
+                    [one, ..] => self.open(&Arc::clone(one)),
+                }
+            }
+            Some((id, What::Workflow { run, .. })) if !self.store.children(&id).is_empty() => {
+                self.list_of(id, Some(run));
+            }
+            Some(_) => self.toggle(),
+            None => {}
+        }
+    }
+
+    fn toggle(&mut self) {
+        if let Some(Screen::Page(p)) = self.screens.last_mut() {
+            p.toggle();
+        }
+    }
+
+    pub fn frame(&mut self, now: f64) -> Frame {
+        safely(|| self.draw(now)).unwrap_or_else(|bug| {
+            self.broke(bug);
+            self.draw(now)
+        })
+    }
+
+    /// How many columns the turns take.
+    fn left(&self) -> usize {
+        let turns = self.open_page().is_some_and(|p| p.turns.len() > 1 && !p.is_raw());
+        if turns && self.size.0 >= WIDE { (self.size.0 / 4).clamp(28, 44) } else { 0 }
+    }
+
+    fn draw(&mut self, now: f64) -> Frame {
+        let (columns, rows) = self.size;
+        let mut f = Frame { size: self.size, slots: Vec::with_capacity(rows * 3), moving: None };
+        if rows < ABOVE + BELOW + 1 || columns < 20 {
+            f.put(0, 0, columns, Text::of(Style::PLAIN, "too small").cut(columns).line(0, false));
+            return f;
+        }
+        let height = rows - ABOVE - BELOW;
+        if let Some(Screen::List(l)) = self.screens.last_mut() {
+            l.refresh(&self.store);
+        }
+        let (left, right) = self.header(now);
+        let mut right = right;
+        let at = columns.saturating_sub(right.width() + 1);
+        f.put(0, 0, at, left.cut(at.saturating_sub(2)).line(0, self.colour));
+        f.put(0, at, columns - at, right.line(at, self.colour));
+        f.put(1, 0, columns, Text::of(Style::DIM, &"─".repeat(columns)).line(0, self.colour));
+        if self.help {
+            self.show_help(&mut f, height);
+        } else {
+            self.show(&mut f, height, now);
+        }
+        f.put(rows - 1, 0, columns, self.footer().cut(columns - 1).line(0, self.colour));
+        f
+    }
+
+    fn show(&mut self, f: &mut Frame, height: usize, now: f64) {
+        let (columns, left) = (self.size.0, self.left());
+        let colour = self.colour;
+        match self.screens.last_mut() {
+            Some(Screen::List(l)) => {
+                let mut lines: Vec<Arc<str>> = l
+                    .rows(&self.store, &self.home, now, columns, height)
+                    .into_iter()
+                    .map(|l| l.text.line(0, colour))
+                    .collect();
+                if lines.is_empty() {
+                    let what = if self.looked.len() < 2 { "looking for sessions" } else { "no session fits" };
+                    lines.push(Text::of(Style::DIM, &format!("  {what}")).line(0, colour));
+                }
+                for row in 0..height {
+                    f.put(ABOVE + row, 0, columns, lines.get(row).cloned().unwrap_or_default());
+                }
+            }
+            Some(Screen::Page(p)) => {
+                p.place(columns - left, height, left, now);
+                let rows = p.rows();
+                let turns = if left > 0 { outline(p, left, height, colour) } else { vec![] };
+                let why = match &p.state {
+                    State::Failed(why) => Some(Text::of(Style::BAD, why)),
+                    State::Reading if rows.is_empty() => Some(Text::of(Style::DIM, "reading")),
+                    State::Ready if rows.is_empty() => Some(Text::of(Style::DIM, "nothing in it")),
+                    _ => None,
+                };
+                let slot = f.slots.len();
+                for row in 0..height {
+                    if left > 0 {
+                        f.put(ABOVE + row, 0, left, turns.get(row).cloned().unwrap_or_default());
+                    }
+                    let (picked, line) = rows.get(row).cloned().unwrap_or_default();
+                    let mark = if picked { Text::of(Style::ACCENT, "▌").line(left, colour) } else { "".into() };
+                    f.put(ABOVE + row, left, 2, mark);
+                    let line = why
+                        .as_ref()
+                        .filter(|_| row == 1)
+                        .map_or(line, |w| w.clone().cut(columns).line(left + 2, colour));
+                    f.put(ABOVE + row, left + 2, columns - left - 2, line);
+                }
+                if left == 0 {
+                    f.moving = Some(Moving { top: ABOVE, rows: height, slot, each: 2 });
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn header(&self, now: f64) -> (Text, Text) {
+        let mut t = Text::of(Style::PLAIN, " ");
+        match self.screens.last() {
+            Some(Screen::List(l)) => {
+                let (main, others) = self.store.count();
+                let s = |n: usize| if n == 1 { "" } else { "s" };
+                match &l.scope {
+                    Scope::Main => {
+                        t.add(Style::BOLD, &format!("{} session{}", commas(main), s(main)));
+                        t.add(Style::DIM, &format!("   {} agents under them", commas(others)));
+                    }
+                    Scope::All => {
+                        t.add(Style::BOLD, &format!("{} sessions, agents too", commas(main + others)));
+                    }
+                    Scope::Of(id, _) => {
+                        t.add(Style::BOLD, &format!("{} agents", commas(l.shown.len())));
+                        t.add(Style::DIM, " of ").add(Style::PLAIN, self.store.get(id).map_or("", |s| title(s)));
+                    }
+                }
+                if self.looked.len() < 2 {
+                    t.add(Style::DIM, "   looking");
+                }
+                if !l.filter.is_empty() {
+                    t.add(Style::DIM, "   with ").add(Style::ACCENT, &l.filter);
+                    t.add(Style::DIM, &format!("   {}", commas(l.shown.len())));
+                }
+                let trouble = self.trouble.values().map(Vec::len).sum::<usize>();
+                let right = match trouble {
+                    0 => Text::new(),
+                    n => Text::of(Style::BAD, &format!("{n} can't be read: ct doctor")),
+                };
+                (t, right)
+            }
+            Some(Screen::Page(p)) => {
+                let s = &p.info;
+                if self.screens.len() > 2 {
+                    t.add(Style::DIM, &"< ".repeat(self.screens.len() - 2));
+                }
+                let folder = s.folder.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+                t.add(Style::DIM, folder).add(Style::DIM, " / ").add(Style::BOLD, title(s));
+                (t, self.facts(p, now))
+            }
+            None => (t, Text::new()),
+        }
+    }
+
+    /// What stands at the right over a session.
+    fn facts(&self, p: &Page, now: f64) -> Text {
+        let s = &p.info;
+        let mut t = Text::new();
+        let status = self.store.get(&s.id).map_or(s.status, |k| k.status);
+        t.add(Style::DIM, s.harness.map_or("", Harness::name));
+        if !s.model.is_empty() {
+            t.add(Style::DIM, " ").add(Style::CODE, model(&s.model));
+        }
+        match status {
+            Status::Running => t.add(Style::GOOD, "  running"),
+            Status::Failed => t.add(Style::BAD, "  failed"),
+            Status::Interrupted => t.add(Style::DIM, "  stopped"),
+            _ => &mut t,
+        };
+        if self.size.0 >= 100 {
+            if let Some(start) = s.started {
+                let end = if status == Status::Running { now } else { s.updated };
+                t.add(Style::DIM, "  ").add(Style::DIM, &took((end - start).max(0.0)));
+            }
+            if let Some(n) = s.tokens {
+                t.add(Style::DIM, &format!("  {} tokens", count(n)));
+            }
+            if let Some(c) = p.totals.cost.or(s.cost) {
+                t.add(Style::DIM, &format!("  ${c:.2}"));
+            }
+            let n = self.store.children(&s.id).len();
+            if n > 0 {
+                t.add(Style::DIM, &format!("  {n} agent{}", if n == 1 { "" } else { "s" }));
+            }
+        }
+        t
+    }
+
+    fn footer(&self) -> Text {
+        if let Some((what, text)) = &self.typing {
+            let mut t = Text::of(Style::DIM, if *what == Typing::Filter { " only with: " } else { " look for: " });
+            t.add(Style::ACCENT, text).add(Style::ACCENT, "_");
+            return t;
+        }
+        if let Some(note) = &self.note {
+            return Text::of(Style::PLAIN, &format!(" {note}"));
+        }
+        if self.help {
+            return Text::of(Style::DIM, " any key closes this");
+        }
+        match self.screens.last() {
+            Some(Screen::Page(p)) if p.is_raw() => Text::of(Style::DIM, " as it was written   r closes it"),
+            Some(Screen::Page(p)) => {
+                let (at, all) = p.at();
+                let mut t = Text::of(Style::DIM, &format!(" {} of {}", commas(at.min(all)), commas(all)));
+                if p.state == State::Reading {
+                    t.add(Style::DIM, ", still reading");
+                }
+                if p.follows {
+                    t.add(Style::GOOD, "   at the end");
+                }
+                if p.words.is_empty() {
+                    t.add(
+                        Style::DIM,
+                        "   enter opens   [ ] prompts   e edits   f failures   a agents   r raw   ? keys   q back",
+                    );
+                } else {
+                    t.add(Style::DIM, "   /").add(Style::ACCENT, &p.words);
+                    t.add(Style::DIM, "   n N next, before   esc ends it");
+                }
+                t
+            }
+            Some(Screen::List(_)) if self.screens.len() > 1 => {
+                Text::of(Style::DIM, " enter opens   s its agents   / filters   q back")
+            }
+            _ => Text::of(Style::DIM, " enter opens   / filters   s its agents   a agents too   ? keys   q quits"),
+        }
+    }
+
+    fn show_help(&self, f: &mut Frame, height: usize) {
+        let keys: &[(&str, &str)] = if self.shows_list() {
+            &[
+                ("up down, j k", "move"),
+                ("space b, g G", "a page on or back, the first, the last"),
+                ("enter", "open the session"),
+                ("s", "the agents it started"),
+                ("a", "all sessions by themselves, agents too, or only yours"),
+                ("/", "only the ones with these words: agent, folder, title, model, branch, running, archived"),
+                ("esc", "clear the filter"),
+                ("q", "back, or quit"),
+                ("", ""),
+                ("●", "running"),
+            ]
+        } else {
+            &[
+                ("up down, j k", "the step before, the next one"),
+                ("space b, g G", "a page on or back, the start, the end"),
+                ("enter", "more of a step, or into the agent it started"),
+                ("o", "more of a step, whatever it is"),
+                ("r", "the step's record as it was written"),
+                ("i", "open its picture"),
+                ("[ ]", "the prompt before, the next prompt"),
+                ("e E", "the next edit, the one before"),
+                ("f F", "the next failure, the one before"),
+                ("a A", "the next agent, the one before"),
+                ("J K", "the next turn, the one before"),
+                ("s", "all agents of this session"),
+                ("/ n N", "look for words, the next place, the one before"),
+                (".", "show the harness's bookkeeping too"),
+                ("q", "back"),
+            ]
+        };
+        for row in 0..height {
+            let line = row.checked_sub(1).and_then(|i| keys.get(i)).map(|(k, what)| {
+                let mut t = Text::of(Style::PLAIN, "  ");
+                t.add_cell(Style::ACCENT, k, 16).add(Style::PLAIN, what);
+                t.cut(self.size.0).line(0, self.colour)
+            });
+            f.put(ABOVE + row, 0, self.size.0, line.unwrap_or_default());
+        }
+    }
+}
+
+fn found(there: bool, note: &mut Option<String>) {
+    if !there {
+        *note = Some("no more of these".into());
+    }
+}
+
+/// The first turn that is shown beside the steps.
+fn first_turn(p: &Page, height: usize) -> usize {
+    p.turn().saturating_sub(height / 2).min(p.turns.len().saturating_sub(height))
+}
+
+/// The turns, for the side of the screen.
+fn outline(p: &Page, width: usize, height: usize, colour: bool) -> Vec<Arc<str>> {
+    let (now, first) = (p.turn(), first_turn(p, height));
+    let digits = p.turns.len().to_string().len();
+    let rows = p.turns.iter().enumerate().skip(first).take(height);
+    rows.map(|(i, t)| {
+        let base = if i == now { Style::BOLD } else { Style::DIM };
+        let mut line = Text::of(if i == now { Style::ACCENT } else { Style::DIM }, &format!(" {:>digits$} ", i + 1));
+        let time = match t.status {
+            Status::Running => "now".into(),
+            _ => t.took.map(took).unwrap_or_default(),
+        };
+        let mark = match t.status {
+            Status::Failed => ("×", Style::BAD),
+            Status::Interrupted => ("○", Style::DIM),
+            Status::Running => ("●", Style::GOOD),
+            _ => (" ", Style::DIM),
+        };
+        let room = width.saturating_sub(digits + 2 + 2 + time.len() + 3);
+        let asked = if t.asked.is_empty() { "(went on)" } else { &t.asked };
+        line.add_cell(base, asked, room).add(Style::DIM, " ").add(mark.1, mark.0);
+        line.add(Style::DIM, &format!(" {time}"));
+        line.cut(width - 1).line(0, colour)
+    })
+    .collect()
+}
+
+#[must_use]
+pub fn commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}

@@ -178,6 +178,24 @@ pub enum AutoAction {
 pub enum Command {
     /// The list of every session, and a reader for them, with the keyboard (the default)
     Tui,
+    /// What ct finds and can open of Claude Code's and Codex's sessions, and records it doesn't know. Counts only
+    Doctor {
+        /// Open every session, not only some of each age
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One session of Claude Code or Codex as text, by its id or the start of it
+    Show {
+        id: String,
+        /// How many columns
+        #[arg(long, default_value_t = 100)]
+        width: usize,
+        /// Every step opened
+        #[arg(long)]
+        open: bool,
+    },
     /// Log this machine in (works over ssh: you approve a code in any browser)
     Login {
         /// Print the link and code as JSON and return at once; the next command finishes the login once you've approved it
@@ -382,6 +400,7 @@ impl Command {
             | Command::Gitleaks { json, .. }
             | Command::Log { json, .. }
             | Command::Delete { json, .. }
+            | Command::Doctor { json, .. }
             | Command::Update { json, .. } => *json,
             _ => false,
         }

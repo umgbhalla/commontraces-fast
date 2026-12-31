@@ -17,7 +17,7 @@ use crate::remind::Action;
 use crate::upload::{
     How, after_words, and, ask_to_publish, expand_targets, rows_for, upload_batch, upload_one, uploaded,
 };
-use crate::{VERSION, auto, gitleaks, mcp, model, remind, say, site, viewer};
+use crate::{VERSION, auto, gitleaks, mcp, model, remind, say, site, ui, viewer};
 
 /// Run a command. Returns the code to leave with.
 pub fn run(env: &Env, cli: Cli) -> Done<u8> {
@@ -31,6 +31,8 @@ pub fn run(env: &Env, cli: Cli) -> Done<u8> {
     };
     match command {
         Command::Tui => tui(env),
+        Command::Doctor { all, json } => ui::doctor::doctor(env, all, json),
+        Command::Show { id, width, open } => ui::doctor::show(env, &id, width, open),
         Command::Bench => {
             viewer::bench::run(env);
             Ok(0)
@@ -87,7 +89,9 @@ fn tui(env: &Env) -> Done<u8> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("The list needs a terminal, and this isn't one. `ct list` prints it.".into());
     }
-    viewer::run(env).map_err(|e| format!("ct: {e}"))?;
+    // the one before reads every agent's sessions, and stays until this one does
+    let old = env.var("CT_VIEWER") == Some("old");
+    if old { viewer::run(env) } else { ui::run(env) }.map_err(|e| format!("ct: {e}"))?;
     Ok(0)
 }
 

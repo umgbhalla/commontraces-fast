@@ -14,7 +14,7 @@ Structure only. Names with a number in them (state_5.sqlite) change between vers
 | The rest | session_index.jsonl (names), history.jsonl (prompts typed), goals_1.sqlite, memories_1.sqlite, generated_images/ | names, goals, pictures |
 
 - **Most rollouts are only there as .jsonl.zst**, while threads.rollout_path still says .jsonl. ct reads none of them today.
-- Unpacking: the median file 28 ms, the 95th percentile 15 ms (14.5 MB out), the largest (291 MB to 512 MB) 0.4 s. The zstd program, one run each.
+- Unpacking: some ms for most files, and under a second for hundreds of MB.
 - Item types, most first: reasoning, commandExecution (command, cwd, aggregatedOutput, exitCode, durationMs), agentMessage, subAgentActivity (agentThreadId), imageView, collabAgentToolCall (prompt, model, receiverThreadIds), fileChange (changes), mcpToolCall (server, tool, arguments, result, error, durationMs), userMessage, webSearch, functionCallOutput, sleep, contextCompaction, imageGeneration, enteredReviewMode and exitedReviewMode, dynamicToolCall.
 - In the raw log the same items are event_msg/item_completed. view.rs skips every event_msg, so exit codes, durations, diffs and subagents are lost.
 
