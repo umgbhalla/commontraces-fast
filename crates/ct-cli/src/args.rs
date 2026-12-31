@@ -321,6 +321,9 @@ pub enum Command {
     Hook {
         #[arg(long)]
         agent: Option<String>,
+        /// Read what the hook had no time for
+        #[arg(long)]
+        later: bool,
     },
     /// Upload finished sessions that rate low as private drafts, by itself. Nothing is published. Off until "auto on"
     Auto {

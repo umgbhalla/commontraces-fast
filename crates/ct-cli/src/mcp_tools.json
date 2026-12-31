@@ -1,0 +1,169 @@
+[
+ {
+  "name": "list_sessions",
+  "description": "List coding-agent sessions on this machine, newest first, numbered for prepare_session. Each has its project folder and first message. The user's include and exclude folders apply.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "limit": {
+     "type": "integer",
+     "description": "how many to list (default 20, or 100 when you narrow it)"
+    },
+    "by_folder": {
+     "type": "boolean",
+     "description": "count the sessions by folder instead of listing them. Start here: it shows where the user's sessions are, so you can ask which ones they want to share"
+    },
+    "folder": {
+     "type": "string",
+     "description": "only sessions that ran in this folder or below"
+    },
+    "since": {
+     "type": "string",
+     "description": "only sessions active since then: 7d, 12h, yesterday, or 2026-12-01"
+    },
+    "until": {
+     "type": "string",
+     "description": "only sessions last active before then; a date includes that day"
+    },
+    "agent": {
+     "type": "string",
+     "description": "only this agent's sessions, e.g. codex or claude-code"
+    },
+    "include_subagents": {
+     "type": "boolean"
+    },
+    "all_folders": {
+     "type": "boolean",
+     "description": "ignore the user's include and exclude folders"
+    }
+   }
+  }
+ },
+ {
+  "name": "prepare_session",
+  "description": "Convert one session to the shared trace format and redact keys, tokens, emails, phone numbers and usernames, all on this machine. Writes a .cleaned.jsonl file and returns its path. Nothing is sent. Before uploading, read the whole file and remove anything private the rules missed: people's names, company or customer names, internal hostnames and URLs, private repo names, file contents that aren't the user's to share. Edit the file in place; upload_draft sends it as it is.",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "session"
+   ],
+   "properties": {
+    "session": {
+     "type": "string",
+     "description": "a number from list_sessions, a file path, or database#id"
+    },
+    "use_model": {
+     "type": "boolean",
+     "description": "the privacy model, which runs on this machine. Left out, it runs if `ct model install` has added it"
+    }
+   }
+  }
+ },
+ {
+  "name": "upload_draft",
+  "description": "Upload a .cleaned.jsonl file as a PRIVATE draft on the user's account and return its review link. Only for a session the user agreed to share, and after you've read the file and found nothing private left in it. Drafts aren't public: publish_draft makes one public.",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "path",
+    "title"
+   ],
+   "properties": {
+    "path": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string",
+     "description": "what the agent was asked to do"
+    },
+    "notes": {
+     "type": "string",
+     "description": "did it work, and where it went wrong"
+    },
+    "outcome": {
+     "type": "string",
+     "enum": [
+      "worked",
+      "partly",
+      "failed",
+      "unsure"
+     ]
+    },
+    "anonymous": {
+     "type": "boolean",
+     "description": "mark the draft to be published without the user's account on it. Only if the user asked for that: they can't delete it once it's public"
+    },
+    "force": {
+     "type": "boolean",
+     "description": "upload a session from a folder the user excluded. Only if the user says to share this one anyway"
+    }
+   }
+  }
+ },
+ {
+  "name": "publish_draft",
+  "description": "Make a draft PUBLIC: anyone can read and download it, and that can't be undone. Only for a session the user agreed to publish. Their yes to the list of sessions you proposed counts, if you told them the sessions would be published. Otherwise ask first.",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "id"
+   ],
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "the draft's id, as upload_draft gave it"
+    },
+    "anonymous": {
+     "type": "boolean",
+     "description": "take the user's account off the trace as it goes public. Nobody but an admin can delete it after that, so only when the user asked for it"
+    }
+   }
+  }
+ },
+ {
+  "name": "folders",
+  "description": "Show or change which project folders' sessions are shared. include limits sessions to those folders; exclude hides them. Change them only when the user asks.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "include": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "folders to add to include"
+    },
+    "exclude": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "folders to add to exclude"
+    },
+    "remove": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "folders to take off both lists"
+    }
+   }
+  }
+ },
+ {
+  "name": "account",
+  "description": "Whether this machine is logged in, as whom, and the user's open drafts.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ },
+ {
+  "name": "login",
+  "description": "Start logging this machine in. Returns a link and a code for the user to approve in any browser; show both to the user. Once they've approved it, the next tool call is logged in.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ }
+]

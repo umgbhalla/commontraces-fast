@@ -7,137 +7,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ct_core::json::{Value, loads};
+use ct_core::json::loads;
 
-struct Home {
-    dir: tempfile::TempDir,
-    vars: Vec<(String, String)>,
-}
-
-#[derive(Debug)]
-struct Said {
-    code: i32,
-    out: String,
-    err: String,
-}
-
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-/// Python 3.14 knows the same letters as ct; an older one is good enough for these.
-fn has_python() -> bool {
-    std::env::var_os("CT_NO_PYTHON").is_none()
-}
-
-impl Home {
-    /// A home folder with made-up sessions of every agent.
-    fn new(seed: &str, count: &str) -> Home {
-        let dir = tempfile::tempdir().unwrap();
-        let h = Home { dir, vars: vec![] }.with("COMMONTRACES_GITLEAKS", "off");
-        let made =
-            h.run(Command::new("python3").arg(repo().join("conformance/machine.py")).args([seed, count, "clean"]));
-        assert_eq!(made.code, 0, "{}", made.err);
-        // what makes them asks the Python cli, which may have kept something
-        for d in [".cache/commontraces", ".config/commontraces"] {
-            let _ = std::fs::remove_dir_all(h.path().join(d));
-        }
-        h
-    }
-
-    fn with(mut self, k: &str, v: &str) -> Home {
-        self.vars.push((k.into(), v.into()));
-        self
-    }
-
-    fn path(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
-    }
-
-    fn run(&self, c: &mut Command) -> Said {
-        c.env_clear().env("HOME", self.path()).env("PATH", std::env::var_os("PATH").unwrap());
-        c.env("TZ", "America/New_York").env("COMMONTRACES_OFFLINE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
-        c.envs(self.vars.iter().cloned()).stdin(Stdio::null()).current_dir(self.path());
-        let o = c.output().unwrap();
-        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
-        Said { code: o.status.code().unwrap_or(-1), out: text(o.stdout), err: text(o.stderr) }
-    }
-
-    fn ct(&self, args: &[&str]) -> Said {
-        self.run(Command::new(env!("CARGO_BIN_EXE_ct")).args(args))
-    }
-
-    fn python(&self, args: &[&str]) -> Said {
-        // Its random ids can be all digits, which its rules may take for a card number. Here they never are.
-        let start = "import runpy, secrets, sys; secrets.token_hex = lambda n: 'ab' * n; del sys.argv[0]; \
-                     runpy.run_path(sys.argv[0], run_name='__main__')";
-        self.run(Command::new("python3").args(["-c", start]).arg(repo().join("cli/commontraces.py")).args(args))
-    }
-
-    /// Everything in what the Python cli keeps, and in the agents' own files.
-    fn theirs(&self) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
-        let (mut out, mut folders) = (BTreeMap::new(), vec![self.path()]);
-        while let Some(d) = folders.pop() {
-            for e in std::fs::read_dir(d).unwrap().flatten() {
-                let p = e.path();
-                if p.file_name().is_some_and(|n| n == "commontraces-ct") {
-                    continue;
-                }
-                if p.is_dir() {
-                    folders.push(p);
-                    continue;
-                }
-                let name = p.to_string_lossy().into_owned();
-                if !name.ends_with("-wal") && !name.ends_with("-shm") && !name.contains("/ours/") {
-                    let at = std::fs::metadata(&p).unwrap().modified().unwrap();
-                    out.insert(p.clone(), (std::fs::read(&p).unwrap(), at));
-                }
-            }
-        }
-        out
-    }
-}
-
-/// The Python's words as ct says them.
-fn as_ct(s: &str) -> String {
-    s.replace(".cache/commontraces/", ".cache/commontraces-ct/")
-        .replace("`commontraces ", "`ct ")
-        .replace(": commontraces upload", ": ct upload")
-        .replace("commontraces redact", "ct redact")
-        .replace("commontraces upload", "ct upload")
-}
-
-/// Numbers are compared as numbers.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::List(a), Value::List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
-        (Value::Dict(a), Value::Dict(b)) => a.keys().eq(b.keys()) && a.iter().zip(b).all(|(a, b)| same(a.1, b.1)),
-        _ => a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if (a - b).abs() < 1e-3),
-    }
-}
-
-/// What a person sees has no control characters in it; the Python prints them.
-fn visible(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() && c != '\n' { '\u{fffd}' } else { c }).collect()
-}
-
-fn alike(h: &Home, args: &[&str]) -> (Said, Said) {
-    let (ours, theirs) = (h.ct(args), h.python(args));
-    assert_eq!(ours.code, theirs.code, "{args:?}\n{}{}\n{}{}", ours.out, ours.err, theirs.out, theirs.err);
-    let out = as_ct(&theirs.out);
-    match (loads(&ours.out), loads(&out)) {
-        (Ok(a), Ok(b)) if args.contains(&"--json") => {
-            assert!(same(&a, &b), "{args:?}\n   ct: {}\npython: {out}", ours.out);
-        }
-        _ => assert_eq!(visible(&ours.out), visible(&out), "{args:?}: ct first"),
-    }
-    (ours, theirs)
-}
-
-/// A cleaned file without its first line, which has an id picked at random.
-fn body(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap().split_once('\n').unwrap().1.to_owned()
-}
+mod side;
+use side::*;
 
 #[test]
 fn listing_and_cleaning_are_as_the_python_does_them() {
@@ -390,6 +263,11 @@ fn nothing_of_the_pythons_changes() {
         &["remind", "status"],
         &["auto", "status"],
         &["hook", "--agent", "claude-code"],
+        &["hook", "--later"],
+        &["auto", "off"],
+        &["auto", "run"],
+        &["remind", "off"],
+        &["update", "--json"],
         &["mcp"],
         &["tui"],
     ] {
@@ -401,15 +279,6 @@ fn nothing_of_the_pythons_changes() {
         let new: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
         assert!(changed.is_empty() && new.is_empty(), "{args:?} changed {changed:?} and made {new:?}");
     }
-}
-
-fn said_of(people: &str) -> String {
-    let row = |kind: &str, text: &str| {
-        format!(
-            "{{\"type\":\"{kind}\",\"uuid\":\"u\",\"sessionId\":\"s\",\"cwd\":\"/w/x\",\"message\":{{\"role\":\"{kind}\",\"content\":\"{text}\"}}}}\n"
-        )
-    };
-    row("user", people) + &row("assistant", "Noted. I'll write to them, and to nobody else, once the tests pass.")
 }
 
 /// The real model, read by ct's worker and by the Python cli, tags the same. CT_MODEL_HOME names a home folder where

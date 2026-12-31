@@ -118,7 +118,7 @@ impl Cache {
 /// What is known about one session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
-    stamp: String,
+    pub stamp: String,
     pub folder: Option<String>,
     /// What reading it said. None when nobody has read it.
     pub seen: Option<Seen>,
@@ -440,7 +440,7 @@ pub fn resolve(env: &Env, target: &str, include_sub: bool) -> Done<String> {
 }
 
 /// Sessions counted by the folder they ran in, the folder with the most first. rows are newest first.
-fn by_folder(rows: &[Row], most: usize) -> Map {
+pub(crate) fn by_folder(rows: &[Row], most: usize) -> Map {
     struct Folder<'a> {
         folder: Option<&'a str>,
         sessions: usize,

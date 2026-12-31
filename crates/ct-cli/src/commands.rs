@@ -3,20 +3,25 @@
 use std::io::IsTerminal;
 
 use ct_core::json::{Map, Value, loads};
-use ct_core::{dict, unicode};
+use ct_core::{dict, trace, unicode};
 
-use crate::args::{Cli, Command, GitleaksAction, ModelAction, ModelFlags};
+use crate::args::{Cli, Command, GitleaksAction, ModelAction, ModelFlags, Switch, UploadArgs};
 use crate::config::{Choice, Config};
 use crate::env::Env;
 use crate::folders::{folder_allowed, folder_arg};
 use crate::listing::{self, Cache, resolve, short};
-use crate::out::{Done, Progress, Stop, json, json_lines, plain};
+use crate::out::{Done, Progress, Stop, ask, json, json_lines, plain};
 use crate::prep::{Pass, prep};
 use crate::prepare::{Taken, gitleaks_json, prepare, redact_file, replaced_lines};
-use crate::{gitleaks, model, say, viewer};
+use crate::remind::Action;
+use crate::upload::{
+    How, after_words, and, ask_to_publish, expand_targets, rows_for, upload_batch, upload_one, uploaded,
+};
+use crate::{VERSION, auto, gitleaks, mcp, model, remind, say, site, viewer};
 
 /// Run a command. Returns the code to leave with.
 pub fn run(env: &Env, cli: Cli) -> Done<u8> {
+    let said = cli.site.as_deref();
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             return tui(env);
@@ -43,22 +48,38 @@ pub fn run(env: &Env, cli: Cli) -> Done<u8> {
         Command::Gitleaks { action, json } => gitleaks_command(env, action, json),
         Command::Log { n, json } => log(env, n, json),
         Command::Logout => {
-            let mut cfg = Config::load(env);
+            let mut cfg = site::config(env); // so that the site is still known
             cfg.log_out();
             cfg.save(env)?;
             say!("Logged out of ct on this machine. You can also remove it from your page on the site.");
             Ok(0)
         }
-        Command::Login { .. }
-        | Command::Whoami { .. }
-        | Command::Upload(_)
-        | Command::Publish { .. }
-        | Command::Delete { .. }
-        | Command::Remind { .. }
-        | Command::Hook { .. }
-        | Command::Auto { .. }
-        | Command::Update { .. }
-        | Command::Mcp => Err("This command isn't in ct yet. Nothing was done.".into()),
+        Command::Login { json } => login(env, &site::site_of(env, said), json),
+        Command::Whoami { json } => whoami(env, &site::site_of(env, said), json),
+        Command::Upload(a) => upload(env, &site::site_of(env, said), &a),
+        Command::Publish { id, anonymous, yes, token, json } => {
+            let how = Ask { site: site::site_of(env, said), token, yes, as_json: json };
+            publish(env, &how, &id, anonymous)
+        }
+        Command::Delete { id, yes, token, json } => {
+            let how = Ask { site: site::site_of(env, said), token, yes, as_json: json };
+            delete(env, &how, &id)
+        }
+        Command::Remind { action, agents } => {
+            let action = match action {
+                Some(Switch::On) => Action::On,
+                Some(Switch::Off) => Action::Off,
+                Some(Switch::Status) | None => Action::Status,
+            };
+            remind::setup(env, action, &agents, true)
+        }
+        Command::Hook { later: true, .. } => Ok(remind::catch_up(env)),
+        Command::Hook { agent, .. } => Ok(remind::hook(env, agent.as_deref())),
+        Command::Auto { action, session, yes } => {
+            auto::auto(env, action, session.as_deref(), yes, &site::site_of(env, said))
+        }
+        Command::Update { action, quiet, json } => update(action, quiet, json),
+        Command::Mcp => Ok(mcp::serve(env)),
     }
 }
 
@@ -373,6 +394,306 @@ fn log(env: &Env, n: i64, as_json: bool) -> Done<u8> {
     }
     if rows.is_empty() {
         say!("Nothing uploaded from this machine with ct yet.");
+    }
+    Ok(0)
+}
+
+fn login(env: &Env, site: &str, as_json: bool) -> Done<u8> {
+    if as_json {
+        // for agents: start, hand back the link, and let a later command pick the login up
+        let d = site::start_login(env, site)?;
+        json(dict! {
+            "url" => d.url, "code" => d.code, "expires_in" => d.expires,
+            "next" => "Show the user the url and code. When they've approved it, `ct whoami --json` says logged_in.",
+        });
+        return Ok(0);
+    }
+    site::login(env, site)?;
+    say!("Next: `ct` to pick sessions to share.");
+    Ok(0)
+}
+
+fn whoami(env: &Env, site: &str, as_json: bool) -> Done<u8> {
+    let Some(token) = site::token_of(env, site, None)? else {
+        let waits = site::pending(env, site);
+        if as_json {
+            let mut d = dict! { "logged_in" => false, "site" => site };
+            if let Some((url, code)) = waits {
+                d.insert("waiting_for_approval".into(), dict! { "url" => url, "code" => code }.into());
+            }
+            json(d);
+        } else if let Some((url, code)) = waits {
+            say!("Not logged in to {site} yet: waiting for you to approve the code {code} at {url}");
+        } else {
+            say!("Not logged in to {site}. Run `ct login`.");
+        }
+        return Ok(1);
+    };
+    let me = site::get(site, "/api/me", &token)?;
+    if as_json {
+        let mut d = dict! { "logged_in" => true, "site" => site };
+        d.extend(me.as_dict().cloned().unwrap_or_default());
+        json(d);
+        return Ok(0);
+    }
+    let n = |k: &str| me.at(k).as_i64().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+    let drafts = me.at("drafts").as_list().map_or(0, <[Value]>::len);
+    say!("{} on {site}: {} published, {drafts} draft(s)", plain(&me.at("name").py_str()), n("traces"));
+    let turns = n("turns");
+    if turns > 0 {
+        let (turns, s, tokens) = (trace::commas(turns), if turns == 1 { "" } else { "s" }, trace::how_big(n("tokens")));
+        say!("Under your account: {turns} turn{s} and about {tokens} tokens.");
+    }
+    Ok(0)
+}
+
+/// How a command that changes something on the site was asked for.
+struct Ask {
+    site: String,
+    token: Option<String>,
+    yes: bool,
+    as_json: bool,
+}
+
+impl Ask {
+    fn token(&self, env: &Env) -> Done<String> {
+        site::need_token(env, &self.site, self.token.as_deref(), !self.as_json)
+    }
+
+    fn ids(&self, command: &str, what: &str, said: &[String]) -> Done<Vec<Value>> {
+        let odd = || format!("`{command}` takes {what} id or its link, like {}/item/k7mq2x9d4f.", self.site);
+        said.iter().map(|x| site::trace_id(x).ok_or_else(|| odd().into())).collect()
+    }
+
+    /// The drafts on the site.
+    fn drafts(&self, token: &str) -> Done<Vec<Value>> {
+        Ok(site::get(&self.site, "/api/me", token)?.at("drafts").as_list().unwrap_or_default().to_vec())
+    }
+}
+
+/// What was done with each trace: an object for one, a list for several.
+fn told(mut all: Vec<Map>, asked: usize) {
+    json(if asked > 1 { all.into() } else { all.pop().map_or(Value::Null, Value::from) });
+}
+
+fn publish(env: &Env, how: &Ask, said: &[String], anonymous: bool) -> Done<u8> {
+    if said.iter().any(|x| std::path::Path::new(x).exists()) {
+        return Err("To upload a file, use `ct upload <file>`. `publish` takes a draft's id.".into());
+    }
+    let ids = how.ids("publish", "a draft's", said)?;
+    let token = how.token(env)?;
+    let one = ids.len() == 1;
+    let names = |ids: &[&Value]| and(&ids.iter().map(|i| i.py_str()).collect::<Vec<_>>());
+    if !how.yes {
+        if how.as_json {
+            return Err("publishing makes the trace public for good; pass --yes once the user has said to".into());
+        }
+        let drafts = how.drafts(&token)?;
+        let marked = |id: &Value| drafts.iter().any(|d| d.at("id") == id && d.at("anonymous").truthy());
+        let all: Vec<&Value> = ids.iter().collect();
+        let anon: Vec<&Value> = ids.iter().filter(|i| anonymous || marked(i)).collect();
+        let what = format!("draft{} {}", if one { "" } else { "s" }, names(&all));
+        let them = if one { "it" } else { "them" };
+        let mut q = format!("Make {what} public? Anyone can download {them}, and that can't be undone. ");
+        if !anon.is_empty() {
+            let which = if one {
+                "It goes".into()
+            } else if anon.len() == ids.len() {
+                "They go".into()
+            } else {
+                format!("{} will go", names(&anon))
+            };
+            let them = if anon.len() == 1 { "it" } else { "them" };
+            q += &format!("{which} up anonymously: not tied to your account, so you can't delete {them} later. ");
+        }
+        if ask(&format!("{q}Type yes to publish: ")).to_lowercase() != "yes" {
+            say!("Not published.");
+            return Ok(1);
+        }
+    }
+    let mut out: Vec<Map> = vec![];
+    let mut done = 0;
+    for id in &ids {
+        match site::publish(&how.site, &token, id, anonymous) {
+            Ok((url, anonymous)) => {
+                done += 1;
+                if !how.as_json {
+                    say!("Published{}: {url}", if anonymous { " anonymously" } else { "" });
+                }
+                let mut d = dict! { "id" => id.clone(), "published" => true, "url" => url, "anonymous" => anonymous };
+                if one {
+                    d.shift_remove("id");
+                }
+                out.push(d);
+            }
+            Err(why) if one => return Err(why),
+            Err(why) => {
+                if !how.as_json {
+                    say!("Not published: draft {}: {why}", id.py_str());
+                }
+                out.push(dict! { "id" => id.clone(), "published" => false, "error" => why.to_string() });
+                if matches!(why, Stop::Site { status: 429, .. }) {
+                    break; // the daily limit: the rest would get the same answer
+                }
+            }
+        }
+    }
+    if how.as_json {
+        told(out, ids.len());
+    }
+    Ok(u8::from(done < ids.len()))
+}
+
+fn delete(env: &Env, how: &Ask, said: &[String]) -> Done<u8> {
+    let ids = how.ids("delete", "a trace's", said)?;
+    let token = how.token(env)?;
+    let one = ids.len() == 1;
+    if !how.yes {
+        if how.as_json {
+            return Err("deleting can't be undone; pass --yes once the user has said to".into());
+        }
+        let drafts = how.drafts(&token).unwrap_or_default();
+        let (names, s) = (and(&ids.iter().map(Value::py_str).collect::<Vec<_>>()), if one { "" } else { "s" });
+        // a draft was never public, so there's nothing out there to warn about
+        let q = if ids.iter().all(|i| drafts.iter().any(|d| d.at("id") == i)) {
+            format!("Delete draft{s} {names}? Type yes: ")
+        } else {
+            format!("Delete trace{s} {names} from the site? Copies people have downloaded stay out there. Type yes: ")
+        };
+        if ask(&q).to_lowercase() != "yes" {
+            say!("Not deleted.");
+            return Ok(1);
+        }
+    }
+    let mut out: Vec<Map> = vec![];
+    let mut done = 0;
+    for id in &ids {
+        match site::delete(&how.site, &token, id) {
+            Ok(was) => {
+                done += 1;
+                if !how.as_json {
+                    say!("Deleted {} {}.", if was.is("draft") { "draft" } else { "trace" }, id.py_str());
+                }
+                out.push(dict! { "id" => id.clone(), "deleted" => true, "was" => was });
+            }
+            Err(why) if one => return Err(why),
+            Err(why) => {
+                if !how.as_json {
+                    say!("Not deleted: trace {}: {why}", id.py_str());
+                }
+                out.push(dict! { "id" => id.clone(), "deleted" => false, "error" => why.to_string() });
+            }
+        }
+    }
+    if how.as_json {
+        told(out, ids.len());
+    }
+    Ok(u8::from(done < ids.len()))
+}
+
+fn upload(env: &Env, site: &str, a: &UploadArgs) -> Done<u8> {
+    let interactive = !a.json && std::io::stdin().is_terminal();
+    let token = match (interactive, a.token.as_deref()) {
+        (false, said) => site::token_of(env, site, said)?.ok_or("not logged in; run `ct login`")?,
+        (true, said) => site::need_token(env, site, said, true)?,
+    };
+    let want = listing::Want::of(env, &a.narrow)?;
+    let targets = expand_targets(&a.targets)?;
+    if want.narrows() && !targets.is_empty() {
+        return Err("Name the sessions, or choose them with --folder, --since, --until and --agent. Not both.".into());
+    }
+    if targets.is_empty() && !want.narrows() {
+        if !interactive {
+            let why = "say which sessions: ct upload <numbers from `list`, or files>, or --since 7d";
+            return Err(why.into());
+        }
+        return tui(env);
+    }
+    let how = How {
+        site: site.into(),
+        token,
+        title: a.title.clone(),
+        notes: a.notes.clone(),
+        outcome: a.outcome.name(),
+        yes: a.yes,
+        force: a.force,
+        model: a.model.want(),
+        images: !a.no_images,
+        include_sub: a.all,
+        interactive,
+        anonymous: a.anonymous,
+        auto: false,
+        // At the keyboard, publishing is asked about once the drafts are saved, so --publish alone changes nothing
+        // there. With --yes too, or from a script or an agent, it publishes.
+        publish: a.publish && (a.yes || !interactive),
+    };
+    let mut tell = |what: &str| {
+        if !a.json {
+            say!("{what}");
+        }
+    };
+    if want.narrows() || targets.len() > 1 {
+        let rows = if want.narrows() {
+            let want = listing::Want { include_sub: a.all, ..want };
+            listing::sessions(env, &want, &mut Progress::new(!a.json))
+        } else {
+            rows_for(env, &targets, a.all)?
+        };
+        if rows.is_empty() {
+            say!("{}", if a.json { "[]" } else { "No sessions match." });
+            return Ok(1);
+        }
+        let results = upload_batch(env, &rows, &how, &mut tell)?;
+        let good = |r: &Map| {
+            (uploaded(r) && !r.contains_key("not_published")) || r.get("status").and_then(Value::as_i64) == Some(409)
+        };
+        let code = u8::from(!results.iter().all(good));
+        if a.json {
+            json_lines(results);
+        }
+        return Ok(code);
+    }
+    let target = &targets[0];
+    let mut progress = Progress::new(interactive);
+    let done = upload_one(env, target, &how, &mut tell, &mut |what| {
+        if what.is_empty() { progress.clear() } else { progress.show(what) }
+    });
+    drop(progress);
+    let mut r = [done.unwrap_or_else(|why| {
+        dict! { "source" => target.as_str(), "uploaded" => false, "stopped" => why.to_string() }
+    })];
+    if let Some(why) = r[0].get("stopped").and_then(Value::as_str) {
+        tell(&format!("Not uploaded: {why}"));
+    }
+    if interactive && !a.yes {
+        ask_to_publish(&how, &mut r);
+    }
+    let [r] = r;
+    let code = u8::from(!uploaded(&r) || r.contains_key("not_published"));
+    if a.json {
+        json_lines(r);
+    } else if uploaded(&r) {
+        say!("{}", after_words(&[r]));
+    }
+    Ok(code)
+}
+
+/// ct is never replaced behind anyone's back, and not by the Python cli that the site serves either.
+fn update(action: Option<Switch>, quiet: bool, as_json: bool) -> Done<u8> {
+    let why = "ct doesn't update itself. Install a newer one the way you installed this one";
+    match action {
+        Some(Switch::On) => return Err(format!("{why}.").into()),
+        Some(Switch::Off) => say!("ct never updates itself, so there's nothing to turn off."),
+        Some(Switch::Status) => say!("ct {VERSION}. {why}."),
+        None if as_json => {
+            json(dict! { "from" => VERSION, "to" => VERSION, "updated" => false, "why" => why });
+            return Ok(1);
+        }
+        None if quiet => return Ok(1),
+        None => {
+            say!("Not updated: {why}.");
+            return Ok(1);
+        }
     }
     Ok(0)
 }
