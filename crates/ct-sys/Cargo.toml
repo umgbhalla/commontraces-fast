@@ -1,6 +1,6 @@
 [package]
 name = "ct-sys"
-description = "The two things ct needs from the system that take unsafe code: watching files with kqueue, and thread priorities."
+description = "The few things ct needs from the system that take unsafe code: watching files with kqueue, thread priorities, and memory used."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

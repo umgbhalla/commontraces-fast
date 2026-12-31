@@ -1,5 +1,6 @@
 //! The terminal: its modes, the thread that writes to it, and which bytes turn one frame into the next.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,6 +22,18 @@ pub struct Frame {
     /// Columns and rows.
     pub size: (usize, usize),
     pub slots: Vec<Slot>,
+    /// Rows that may move up or down together. They are as wide as the screen.
+    pub moving: Option<Moving>,
+}
+
+/// Rows of the screen whose slots come one after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moving {
+    pub top: usize,
+    pub rows: usize,
+    /// The first slot of the first row, and how many slots a row has.
+    pub slot: usize,
+    pub each: usize,
 }
 
 impl Frame {
@@ -35,6 +48,43 @@ impl Frame {
             && self.slots.iter().zip(&other.slots).all(|(a, b)| place(a) == place(b))
     }
 
+    /// How many rows up the moving ones have gone since another frame, when that is less to send than drawing them.
+    fn moved(&self, before: &Frame) -> Option<(Moving, isize)> {
+        /// What moving them takes, in bytes.
+        const COST: usize = 24;
+        let m = self.moving.filter(|m| before.moving == Some(*m))?;
+        let row = |f: &'_ Frame, i: usize| -> std::ops::Range<usize> {
+            (m.slot + i * m.each).min(f.slots.len())..(m.slot + (i + 1) * m.each).min(f.slots.len())
+        };
+        let last = |f: &Frame, i: usize| f.slots.get(m.slot + (i + 1) * m.each - 1).map(|s| Arc::clone(&s.bytes));
+        let mut old: HashMap<Arc<str>, Option<usize>> = HashMap::new();
+        for i in 0..m.rows {
+            if let Some(b) = last(before, i).filter(|b| !b.is_empty()) {
+                old.entry(b).and_modify(|at| *at = None).or_insert(Some(i));
+            }
+        }
+        let mut votes: HashMap<isize, usize> = HashMap::new();
+        for i in 0..m.rows {
+            if let Some(Some(at)) = last(self, i).and_then(|b| old.get(&b)) {
+                *votes.entry(*at as isize - i as isize).or_default() += 1;
+            }
+        }
+        let by = votes.into_iter().filter(|v| v.0 != 0).max_by_key(|v| (v.1, v.0))?.0;
+        // what doesn't have to be drawn when they move this far
+        let kept = |by: isize| -> usize {
+            let same = |i: &usize| {
+                let from = i.checked_add_signed(by).filter(|f| *f < m.rows);
+                from.is_some_and(|f| {
+                    let (new, old) = (&self.slots[row(self, *i)], &before.slots[row(before, f)]);
+                    new.iter().zip(old).all(|(a, b)| a.bytes == b.bytes)
+                })
+            };
+            let size = |i: usize| self.slots[row(self, i)].iter().map(|s| s.bytes.len()).sum::<usize>();
+            (0..m.rows).filter(same).map(size).sum()
+        };
+        (kept(by) > kept(0) + COST).then_some((m, by))
+    }
+
     /// The bytes that turn what is on the screen into this. Nothing when it is the same.
     #[must_use]
     pub fn after(&self, before: Option<&Frame>) -> String {
@@ -43,12 +93,28 @@ impl Frame {
         if before.is_none() {
             out.push_str("\x1b[0m\x1b[2J");
         }
+        let moved = before.and_then(|b| self.moved(b));
+        if let Some((m, by)) = moved {
+            let (n, way) = (by.unsigned_abs(), if by > 0 { 'S' } else { 'T' });
+            let _ = write!(out, "\x1b[{};{}r\x1b[{n}{way}\x1b[r", m.top + 1, m.top + m.rows);
+        }
+        // what is in a slot's place now
+        let old = |i: usize| -> Option<&str> {
+            let b = before?;
+            let Some((m, by)) = moved.filter(|(m, _)| (m.slot..m.slot + m.rows * m.each).contains(&i)) else {
+                return Some(&b.slots[i].bytes);
+            };
+            let (row, k) = ((i - m.slot) / m.each, (i - m.slot) % m.each);
+            let from = row.checked_add_signed(by).filter(|f| *f < m.rows);
+            Some(from.map_or("", |f| &b.slots[m.slot + f * m.each + k].bytes))
+        };
         for (i, slot) in self.slots.iter().enumerate() {
-            if before.is_some_and(|b| b.slots[i].bytes == slot.bytes) {
+            let old = old(i);
+            if old == Some(&*slot.bytes) {
                 continue;
             }
             let _ = write!(out, "\x1b[{};{}H", slot.row + 1, slot.column + 1);
-            if before.is_some() {
+            if old.is_some_and(|o| !o.is_empty()) {
                 if slot.column + slot.width >= self.size.0 {
                     out.push_str("\x1b[K");
                 } else if slot.width > 0 {
@@ -157,7 +223,7 @@ mod tests {
     use super::*;
 
     fn frame(rows: &[&str]) -> Frame {
-        let mut f = Frame { size: (10, 2), slots: vec![] };
+        let mut f = Frame { size: (10, 2), ..Frame::default() };
         for (i, r) in rows.iter().enumerate() {
             f.put(i / 2, i % 2 * 5, 5, (*r).into());
         }

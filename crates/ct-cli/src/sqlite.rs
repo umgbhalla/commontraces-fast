@@ -1560,6 +1560,97 @@ impl Paged {
     }
 }
 
+/// One sweep over the rows that hold what was said in a database, for all of its sessions together.
+struct Sweep {
+    table: &'static str,
+    /// What the row is fetched by when it may have what is looked for.
+    key: &'static str,
+    format: Format,
+    /// A row's session, its role and all of its data.
+    get: String,
+}
+
+impl Harness {
+    /// Look through part of n of what all sessions in a database say. may sees each row's bytes as they are, and give
+    /// gets the rows it chose: the session, and the row. False when sessions of this kind have to be read one by one.
+    pub fn sweep(
+        self,
+        path: &Path,
+        (part, n): (i64, i64),
+        may: &dyn Fn(&[u8]) -> bool,
+        stop: &dyn Fn() -> bool,
+        give: &mut dyn FnMut(String, DbRow),
+    ) -> Result<bool> {
+        let db = open_within(path, Duration::from_millis(300))?;
+        let mut sweeps = Vec::new();
+        match self {
+            Harness::OpenCode => {
+                let t = tables(&db)?;
+                if t.contains("session_v2") {
+                    let parts = if t.contains("session_part") { WITH_PARTS } else { "m.data" };
+                    let get = |by: &str| {
+                        format!(
+                            "select m.session_id, m.type, {parts} from session_message m where m.{by}=?
+                                 and m.session_id in (select id from session_v2)"
+                        )
+                    };
+                    let format = Format::OpenCode;
+                    sweeps.push(Sweep { table: "session_message", key: "rowid", format, get: get("rowid") });
+                    if t.contains("session_part") {
+                        sweeps.push(Sweep { table: "session_part", key: "message_id", format, get: get("id") });
+                    }
+                }
+                if t.contains("part") {
+                    let other = if t.contains("session_v2") {
+                        "and m.session_id not in (select id from session_v2)"
+                    } else {
+                        ""
+                    };
+                    let get = format!(
+                        "select m.session_id, json_extract(m.data, '$.role'), p.data
+                         from part p join message m on m.id = p.message_id where p.rowid=? {other}"
+                    );
+                    sweeps.push(Sweep { table: "part", key: "rowid", format: Format::OpenCodePart, get });
+                }
+            }
+            Harness::Goose => {
+                let get = format!("select session_id, {GOOSE_ROW} from messages where rowid=?");
+                sweeps.push(Sweep { table: "messages", key: "rowid", format: Format::Goose, get });
+            }
+            _ => return Ok(false),
+        }
+        for s in sweeps {
+            let ends = format!("select coalesce(min(rowid), 0), coalesce(max(rowid), -1) from {}", s.table);
+            let (first, last): (i64, i64) = db.query_row(&ends, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let each = last.saturating_sub(first).saturating_add(n) / n;
+            let from = first.saturating_add(each.saturating_mul(part));
+            let to = if part + 1 == n { last } else { from.saturating_add(each - 1) };
+            let data = if s.table == "messages" { "content_json" } else { "data" };
+            let sql = format!("select {}, {data} from {} where rowid between ? and ?", s.key, s.table);
+            let (mut all, mut get) = (db.prepare(&sql)?, db.prepare(&s.get)?);
+            let mut rows = all.query([from, to])?;
+            while let Some(r) = rows.next()? {
+                if stop() {
+                    return Ok(true);
+                }
+                let (ValueRef::Text(b) | ValueRef::Blob(b)) = r.get_ref(1)? else { continue };
+                if !may(b) {
+                    continue;
+                }
+                let key: rusqlite::types::Value = r.get(0)?;
+                let found = get.query_row([&key], |r| {
+                    let row = DbRow { format: s.format, role: text(r, 1)?.unwrap_or_default(), data: bytes(r, 2)? };
+                    Ok((text(r, 0)?.unwrap_or_default(), row))
+                });
+                if let Some((id, row)) = found.optional()? {
+                    give(id, row);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Whether a file is a SQLite database.
 #[must_use]
 pub fn is_database(path: &Path) -> bool {

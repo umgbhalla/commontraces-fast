@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
-use ct_core::trace::commas;
+use ct_core::trace::{commas, how_big};
 
+use super::find::{Find, Found};
 use super::list::{List, agent};
 use super::pane::{Area, Pane};
-use super::term::Frame;
+use super::search::Query;
+use super::term::{Frame, Moving};
 use super::text::{Style, Text};
+use super::tree::Change;
 use super::work::{Answer, Ask, Msg};
 use crate::env::Env;
 
@@ -18,15 +21,28 @@ enum Focus {
     Reader,
 }
 
+/// A search in every session.
+struct Everywhere {
+    words: String,
+    found: Found,
+}
+
 pub struct App {
     size: (usize, usize),
     colour: bool,
+    /// Whether the terminal is asked to move rows that are on the screen.
+    scrolls: bool,
     pub list: List,
     pub pane: Pane,
     focus: Focus,
     typing: bool,
-    /// What is being typed to look for in the open session.
+    /// What is being typed to look for: in the open session, or from the list in all of them.
     words: Option<String>,
+    /// What every session was looked through for. Only the ones that have it are listed.
+    everywhere: Option<Everywhere>,
+    /// The number of that search.
+    searches: u64,
+    pub finds: Vec<Find>,
     help: bool,
     /// Whether what the list shows has been checked, at least the newest of it.
     trusted: bool,
@@ -52,26 +68,28 @@ const ABOVE: usize = 2;
 const BELOW: usize = 1;
 const GAP: usize = 2;
 
-const KEYS: [(&str, &str); 19] = [
+/// Each fits beside its key in 80 columns.
+const KEYS: [(&str, &str); 20] = [
     ("up down, j k", "move"),
     ("space, b", "a page on, a page back"),
     ("g, G", "to the start, to the end"),
-    ("enter", "list: open the session.  reader: open a call, a result, or more of a text"),
+    ("enter", "list: open the session.  reader: open a call or a long text"),
     ("backspace", "reader: fold it again"),
-    ("/", "reader: look for words in the whole session. each text is looked through by itself"),
+    ("/", "reader: look for words in the session, in one text at a time"),
     ("n, N", "reader: on to the next place with them, back to the one before"),
-    ("[, ]", "reader: back to what you said before this, on to what you said next"),
-    ("c", "reader: the session as it would be shared, with what is private taken out, and back"),
+    ("[, ]", "reader: back to what you said before this, or on"),
+    ("c", "reader: as it would be shared, private values taken out"),
     ("f", "reader: stay at the end as more is said, or stop"),
     ("tab", "to the list, to the reader"),
-    ("/", "list: filter by agent, folder and title. every word has to be there"),
-    ("esc", "clear the filter, or go back"),
+    ("/", "list: filter by agent, folder and title, on every word"),
+    ("s", "list: only the sessions in which these words were said"),
+    ("esc", "end the search, clear the filter, or go back"),
     ("q", "back, and from the list: quit"),
     ("ctrl-c", "quit"),
-    ("mouse", "the wheel scrolls, a click picks. hold shift or option to select text"),
+    ("mouse", "the wheel scrolls, a click picks. shift or option selects"),
     ("?", "these keys"),
-    ("", ""),
-    ("", "All but the cleaned view is as the agents wrote it: nothing has been taken out. It stays on this machine."),
+    ("", "Quotes and \\ are found in texts and calls, not in packed JSON."),
+    ("", "Only the cleaned view is clean. Nothing leaves this machine."),
 ];
 
 impl App {
@@ -81,11 +99,15 @@ impl App {
         App {
             size,
             colour,
+            scrolls: env.var("CT_SCROLL_REGIONS") != Some("off"),
             list: List::new(env),
             pane: Pane::new(colour),
             focus: Focus::List,
             typing: false,
             words: None,
+            everywhere: None,
+            searches: 0,
+            finds: vec![],
             help: false,
             trusted: false,
             checked: false,
@@ -113,6 +135,12 @@ impl App {
             _ if mac => "raw, on this Mac",
             _ => "raw, on this machine",
         }
+    }
+
+    /// How far the search in all sessions has come, while there is one.
+    #[must_use]
+    pub fn searched(&self) -> Option<&Found> {
+        self.everywhere.as_ref().map(|e| &e.found)
     }
 
     /// Whether the list is on the screen.
@@ -166,7 +194,18 @@ impl App {
             Msg::Catalog(c) => self.list.start(c),
             Msg::NoCatalog => (self.first_run, self.trusted) = (true, true),
             Msg::Newest => self.trusted = true,
-            Msg::Changes(changes) => self.list.change(changes),
+            Msg::Changes(changes) => {
+                if self.everywhere.is_some() {
+                    let now = |c: &Change| if let Change::Now(row) = c { Some(Arc::clone(&row.name)) } else { None };
+                    self.finds.push(Find::Changed(changes.iter().filter_map(now).collect()));
+                }
+                self.list.change(changes);
+            }
+            Msg::Found(mut found) => {
+                let Some(e) = self.everywhere.as_mut().filter(|_| found.search == self.searches) else { return false };
+                self.list.found(std::mem::take(&mut found.new), &std::mem::take(&mut found.lost));
+                e.found = found;
+            }
             Msg::Checked => {
                 (self.checked, self.trusted) = (true, true);
                 self.list.hold();
@@ -189,6 +228,9 @@ impl App {
             Some((name, _)) if self.pane.name.as_ref() == Some(&name) => {}
             Some((name, harness)) => {
                 self.pane.open(&name, agent(harness));
+                if let Some(e) = &self.everywhere {
+                    self.pane.look_for(&e.words);
+                }
                 self.pane.asks.push(Ask::Near(self.list.near()));
             }
             None if self.pane.name.is_some() => self.pane.close(),
@@ -270,6 +312,7 @@ impl App {
 
     fn type_words(&mut self, mut words: String, code: KeyCode, ctrl: bool) {
         match code {
+            KeyCode::Enter if self.focus == Focus::List => return self.search_everywhere(words),
             KeyCode::Enter => return self.pane.search_for(&words),
             KeyCode::Esc => return,
             KeyCode::Backspace if words.is_empty() => return,
@@ -281,6 +324,24 @@ impl App {
             _ => {}
         }
         self.words = Some(words);
+    }
+
+    /// Look for words in every session. Without any, list them all again.
+    fn search_everywhere(&mut self, words: String) {
+        self.searches += 1;
+        let search = self.searches;
+        let Some(query) = Query::new(&words).map(Arc::new) else {
+            if self.everywhere.take().is_some() {
+                self.finds.push(Find::Stop { search });
+                self.list.only_found(false);
+                self.pane.stop_search();
+            }
+            return;
+        };
+        self.finds.push(Find::Start { search, query, sessions: self.list.everything() });
+        self.everywhere = Some(Everywhere { words, found: Found::default() });
+        self.list.only_found(true);
+        self.pane.close();
     }
 
     fn command(&mut self, code: KeyCode) {
@@ -296,7 +357,12 @@ impl App {
             KeyCode::Esc if reader && self.pane.searches() => self.pane.stop_search(),
             KeyCode::Char('q') | KeyCode::Esc if reader => self.focus = Focus::List,
             KeyCode::Char('q') => self.ended = true,
+            KeyCode::Esc if self.everywhere.is_some() => self.search_everywhere(String::new()),
             KeyCode::Esc => self.list.set_filter(String::new()),
+            KeyCode::Char('s') if !reader && self.checked => self.words = Some(String::new()),
+            KeyCode::Char('s') if !reader => {
+                self.note = Some("Still looking for sessions. s works when all are listed.".into())
+            }
             KeyCode::Char('/') if !reader => self.typing = true,
             KeyCode::Char('/') if reader => self.words = Some(String::new()),
             KeyCode::Char(c @ ('n' | 'N')) if reader => self.pane.next_hit(c == 'n'),
@@ -344,7 +410,7 @@ impl App {
         self.open_picked();
         let (columns, rows) = self.size;
         let layout = self.layout();
-        let mut f = Frame { size: self.size, slots: Vec::with_capacity(rows * 3) };
+        let mut f = Frame { size: self.size, slots: Vec::with_capacity(rows * 3), moving: None };
         if rows < ABOVE + BELOW + 1 || columns < 20 {
             f.put(0, 0, columns, Text::of(Style::PLAIN, "too small").cut(columns).line(0, false));
             return f;
@@ -366,6 +432,10 @@ impl App {
                 self.pane.place(a);
                 self.show_reader(&mut f, a);
             }
+        }
+        if self.scrolls && !self.help && !self.wide() {
+            let (slot, rows) = (3, rows - ABOVE - BELOW);
+            f.moving = Some(Moving { top: ABOVE, rows, slot, each: (f.slots.len() - slot) / rows });
         }
         f.put(rows - 1, 0, columns, self.footer().cut(columns.saturating_sub(1)).line(0, self.colour));
         f
@@ -398,6 +468,20 @@ impl App {
             t.add(Style::ACCENT, if self.typing { "_" } else { "" });
             t.add(Style::DIM, &format!("   {} fit", commas(shown as u64)));
         }
+        if let Some(e) = &self.everywhere {
+            let f = &e.found;
+            t.add(Style::DIM, "   said: ").add(Style::ACCENT, &e.words);
+            t.add(Style::DIM, &format!("   in {}", commas(self.list.count_found() as u64)));
+            if f.ended {
+                t.add(Style::DIM, &format!("   {} searched", how_big(f.all)));
+            } else {
+                t.add(Style::DIM, &format!("   {} of {} searched", how_big(f.done), how_big(f.all)));
+            }
+            if f.failed > 0 {
+                let them = if f.failed == 1 { "session" } else { "sessions" };
+                t.add(Style::BAD, &format!("   {} {them} can't be read", commas(f.failed as u64)));
+            }
+        }
         if self.checked && self.list.left() > 0 {
             t.add(Style::DIM, &format!("   reading titles, {} left", commas(self.list.left() as u64)));
         }
@@ -410,7 +494,8 @@ impl App {
 
     fn footer(&self) -> Text {
         if let Some(words) = &self.words {
-            let mut t = Text::of(Style::DIM, " look for: ");
+            let all = self.focus == Focus::List;
+            let mut t = Text::of(Style::DIM, if all { " look in all sessions for: " } else { " look for: " });
             t.add(Style::ACCENT, words).add(Style::ACCENT, "_");
             t.add(Style::DIM, "   enter looks, esc doesn't. a capital letter makes capitals matter");
             return t;
@@ -421,7 +506,7 @@ impl App {
         let keys = match self.focus {
             _ if self.help => " any key closes this",
             Focus::List if self.typing => " type to filter   enter keeps it   esc clears it",
-            Focus::List => " enter opens   / filters   ? keys   q quits",
+            Focus::List => " enter opens   / filters   s looks in all of them   ? keys   q quits",
             Focus::Reader if self.pane.cleaned().is_some() => " c shows it raw   ? keys",
             Focus::Reader => " enter opens a line   g G ends   ? keys   q back",
         };
@@ -468,6 +553,8 @@ impl App {
         if rows.is_empty() {
             let why = match () {
                 () if !self.trusted => " checking the sessions there were last time",
+                () if self.everywhere.as_ref().is_some_and(|e| !e.found.ended) => " looking through what was said",
+                () if self.everywhere.is_some() => " No session that fits has these words in it.",
                 () if !self.list.is_empty() => " No session fits the filter.",
                 () if self.checked && self.waiting.is_empty() => " No agent sessions were found on this machine.",
                 () => " looking for sessions",

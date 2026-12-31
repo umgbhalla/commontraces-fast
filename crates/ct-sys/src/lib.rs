@@ -1,4 +1,4 @@
-//! The two things ct needs from the system that take unsafe code. Everything here is safe to call.
+//! The few things ct needs from the system that take unsafe code. Everything here is safe to call.
 
 use std::cell::Cell;
 
@@ -39,6 +39,24 @@ pub fn matters(how: Matters) {
 #[must_use]
 pub fn how_it_matters() -> Option<Matters> {
     MATTERS.get()
+}
+
+/// The most memory this process has had at once, in bytes. 0 where that isn't known.
+#[must_use]
+pub fn peak_memory() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut said = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: it fills in the struct it is given, for which zeros are fine too.
+        let said = unsafe {
+            libc::getrusage(libc::RUSAGE_SELF, said.as_mut_ptr());
+            said.assume_init()
+        };
+        let most = u64::try_from(said.ru_maxrss).unwrap_or(0);
+        if cfg!(target_vendor = "apple") { most } else { most * 1024 }
+    }
+    #[cfg(not(unix))]
+    0
 }
 
 #[cfg(target_vendor = "apple")]

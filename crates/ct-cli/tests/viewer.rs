@@ -412,7 +412,7 @@ fn a_second_start_shows_what_is_there_now() {
     let mut v = Viewer::start(home.path(), 160, 40);
     let s = v.has(" 30 sessions   live"); // before that the count is of last time, and it says so
     assert!(!s.contains("task number 3 ") && s.contains("task number 5 "), "{s}");
-    let s = v.until("titles", |s| s.contains("changed number 4") && s.contains("new number 99"));
+    let s = v.until("titles", |s| ["changed number 4", "new number 99", "task number 0"].iter().all(|t| s.contains(t)));
     assert!(s.find("changed number 4") < s.find("new number 99") && s.find("new number 99") < s.find("task number 0"));
     v.keys("q");
     v.ends();
@@ -721,5 +721,43 @@ fn the_cleaned_view() {
     let s = v.has("gitleaks is turned off");
     assert!(s.contains("cleaned, on this") && !s.contains(key), "{s}");
     v.keys("qq");
+    v.ends();
+}
+
+/// The list can be narrowed to the sessions that have some words in them, and goes on being right.
+#[test]
+fn looking_in_every_session() {
+    let home = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        let more = if i % 20 == 7 { "the Marmot sleeps" } else { "nothing much" };
+        let text =
+            user(&format!("session {i:02}"), "/w/x") + &user(more, "/w/x") + &user(&"and on ".repeat(200), "/w/x");
+        put(home.path(), &format!("s{i:02}.jsonl"), &text, 100 + i);
+    }
+    let mut v = Viewer::start(home.path(), 140, 30);
+    v.has(" 60 sessions   live");
+    v.keys("smarmot sl");
+    v.has("look in all sessions for: marmot sl_");
+    v.keys("\r");
+    v.has("said: marmot sl   in 3   106k searched");
+    v.until("the titles", |s| ["session 07", "session 27", "session 47"].iter().all(|n| s.contains(n)));
+    let s = v.until("the place in it", |s| s.contains("session 07") && s.contains("the Marmot sleeps"));
+    assert!(s.contains("session 27") && s.contains("session 47") && !s.contains("session 08"), "{s}");
+    // one more says it now
+    append(home.path(), "s30.jsonl", &user("a marmot slept", "/w/x"));
+    v.has("session 30");
+    v.keys("g\r"); // what was picked stays picked until then
+    v.has("a marmot slept");
+    v.has("1 of 1 ");
+    v.keys("q/27");
+    v.until("both ways", |s| s.contains("session 27") && !s.contains("session 47"));
+    v.keys("\r\x1b");
+    let s = v.until("only the filter", |s| !s.contains("said:"));
+    assert!(s.contains("filter: 27"), "{s}");
+    v.keys("\x1b");
+    v.until("all again", |s| s.contains("session 08") && s.contains("session 09"));
+    v.keys("sno such words\r");
+    v.has("No session that fits has these words in it.");
+    v.keys("q");
     v.ends();
 }

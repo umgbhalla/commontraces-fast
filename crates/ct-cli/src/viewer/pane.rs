@@ -125,6 +125,8 @@ pub struct Pane {
     seeking: bool,
     seek_next: VecDeque<bool>,
     search: Option<Search>,
+    /// What to look for as soon as the session is there.
+    then: Option<String>,
     /// The number of the search, so that what an earlier one finds isn't taken for its own.
     searches: u64,
     /// The hit to go to, once its row is loaded, and whether that was asked for.
@@ -485,6 +487,9 @@ impl Pane {
         self.lay_out(anchor);
         self.ask();
         self.reach_goal();
+        if is_whole && let Some(words) = self.then.take() {
+            self.search_for(&words);
+        }
         if was_mine {
             self.seeking = false;
             while !self.seeking
@@ -694,6 +699,11 @@ impl Pane {
         } else {
             self.said = Some("You said nothing further that way.".into());
         }
+    }
+
+    /// Look for words in the session that is being opened, once it is there.
+    pub fn look_for(&mut self, words: &str) {
+        self.then = Some(words.into());
     }
 
     /// Look for words in the whole session, and go to where they are: from here back, or else on.

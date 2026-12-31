@@ -18,6 +18,8 @@ use crate::sqlite;
 
 /// What is read at once.
 const CHUNK: u64 = 256 * 1024;
+/// How much of a file is looked at for its format.
+pub(super) const FORMAT_HEAD: usize = CHUNK as usize;
 const BIG_CHUNK: u64 = 1024 * 1024;
 /// The most of one row that is read. The rest of a longer one isn't shown.
 pub(super) const LONGEST_ROW: u64 = 64 * 1024 * 1024;
@@ -165,12 +167,12 @@ fn since(then: i64) -> i64 {
     now.map_or(0, |d| d.as_nanos() as i64).saturating_sub(then)
 }
 
-fn trace(file: &File, at: u64) -> std::io::Result<u64> {
+pub(super) fn trace(file: &File, at: u64) -> std::io::Result<u64> {
     Ok(super::catalog::hash(&read(file, at.saturating_sub(TRACE), at)?))
 }
 
 /// The format a file's first lines show, and whether there are enough of them to know.
-fn format_of(head: &[u8]) -> (Option<Format>, bool) {
+pub(super) fn format_of(head: &[u8]) -> (Option<Format>, bool) {
     const LINES: usize = 50;
     let found = head.split(|b| *b == b'\n').take(LINES).filter_map(Format::of_line).min();
     (found, memchr_iter(b'\n', head).nth(LINES).is_some() || head.len() as u64 >= CHUNK)
@@ -671,7 +673,7 @@ impl Session {
 }
 
 /// Whether text is one whole JSON value.
-fn whole(text: &[u8]) -> bool {
+pub(super) fn whole(text: &[u8]) -> bool {
     std::str::from_utf8(text).is_ok_and(|t| ct_core::json::loads(t).is_ok())
 }
 

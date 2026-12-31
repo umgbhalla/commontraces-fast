@@ -7,12 +7,14 @@
 pub mod app;
 pub mod bench;
 pub mod catalog;
+pub mod find;
 pub mod index;
 pub mod keeper;
 pub mod list;
 pub mod pane;
 pub mod search;
 pub mod session;
+pub mod stage;
 pub mod term;
 pub mod text;
 pub mod tree;
@@ -76,6 +78,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     let (to, from) = channel();
     let (keeper, labels) = keeper::start(env, to.clone());
     let ask = work::reader(env, to.clone());
+    let finder = find::Finder::start(to.clone());
     let watch = watch::Watch::start(keeper.clone(), ask.clone());
     let _ = keeper.send(Note::Watch(Arc::clone(&watch)));
     signals(to.clone())?;
@@ -127,6 +130,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
         for a in app.pane.asks.drain(..) {
             ask.send(a);
         }
+        app.finds.drain(..).for_each(|f| finder.send(f));
         let unread = app.list.unread();
         if !unread.is_empty() {
             labels.first(&unread);

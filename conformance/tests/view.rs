@@ -216,7 +216,7 @@ fn database_rows_say_what_the_readers_find() {
     let dir = tempfile::tempdir().unwrap();
     python("machine.py", &[&seed(), "12", "clean"], dir.path());
     let mut seen = std::collections::BTreeMap::new();
-    let mut pages = 0;
+    let (mut pages, mut swept) = (0, 0);
     let mut folders = vec![dir.path().to_owned()];
     while let Some(folder) = folders.pop() {
         for e in std::fs::read_dir(folder).unwrap() {
@@ -226,7 +226,9 @@ fn database_rows_say_what_the_readers_find() {
                 continue;
             }
             let Some(harness) = Harness::of(&path) else { continue };
+            let mut one_by_one = vec![];
             for s in harness.sessions(&path, true).unwrap() {
+                harness.rows(&path, &s.id, |r| one_by_one.push((s.id.clone(), r))).unwrap();
                 let (msgs, _) = harness.read(&path, &s.id).unwrap();
                 let mut events = Vec::new();
                 let mut add = |r: sqlite::DbRow| {
@@ -247,9 +249,27 @@ fn database_rows_say_what_the_readers_find() {
                 assert_eq!(ours, theirs, "{} {}", path.display(), s.id);
                 *seen.entry(harness.name()).or_insert(0) += 1;
             }
+            // looked through all together, they are the same too
+            let mut together = vec![];
+            for part in 0..5 {
+                let mut give = |id, row| together.push((id, row));
+                if !harness.sweep(&path, (part, 5), &|_| true, &|| false, &mut give).unwrap() {
+                    break;
+                }
+            }
+            if matches!(harness, Harness::OpenCode | Harness::Goose) {
+                let listed: std::collections::HashSet<_> = one_by_one.iter().map(|r| r.0.clone()).collect();
+                together.retain(|r| listed.contains(&r.0));
+                for all in [&mut together, &mut one_by_one] {
+                    all.sort_by(|a, b| (&a.0, &a.1.role, &a.1.data).cmp(&(&b.0, &b.1.role, &b.1.data)));
+                    all.dedup();
+                }
+                assert_eq!(together, one_by_one, "{}", path.display());
+                swept += one_by_one.len();
+            }
         }
     }
-    assert!(pages > 15, "{pages}");
+    assert!(pages > 15 && swept > 100, "{pages} {swept}");
     assert!(seen.len() == 5 && seen.values().all(|n| *n > 5), "{seen:?}");
 }
 

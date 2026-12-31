@@ -16,7 +16,7 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Time finding the sessions on this machine, source by source
+    /// Time finding, showing and searching the sessions on this machine. Prints numbers, not names
     Bench,
 }
 

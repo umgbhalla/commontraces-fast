@@ -11,10 +11,9 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 | The gitleaks pass, and checking its release archive | crates/ct-gitleaks | conformance/tests/gitleaks.rs with the real gitleaks 8.30.1, crates/ct-gitleaks/tests/stand_in.rs for every way it can fail |
 | Row parsers for the reader, one per agent | crates/ct-core/src/view.rs, scan.rs | conformance/tests/view.rs: against the converters |
 | Cleaning a session: conversion, the rules, gitleaks and fetching it. Not the privacy model | crates/ct-cli: prep, gitleaks | conformance/tests/machine.rs, on every made-up file and database, with gitleaks off; the gitleaks pass has its own test above |
-| The viewer, stages 1 to 4 of docs/ct-viewer.md: `ct` lists every session, reads and searches any of them, and shows one cleaned | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; unit tests beside the code |
+| The viewer, all five stages of docs/ct-viewer.md: `ct` lists every session, reads and searches any or all of them, and shows one cleaned. `ct bench` times it | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; crates/ct-cli/tests/oracle.rs: after each of 220 random keys, a terminal emulator's screen against the rows that were meant, at five sizes and settings, and snapshots at three sizes; unit tests beside the code |
 
 ## Not there yet
-- The viewer's stage 5: searching in all sessions, the bench command's bytes and memory, scroll regions.
 - Linux is only checked by the compiler, for aarch64. No test has run there.
 - `ct list`, cleaning a file from the command line, the privacy model, and every other command. `ct` without a command is the viewer, and the only thing it does.
 - The test that a fake original install stays byte-identical for every command.
@@ -37,6 +36,11 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 - The cleaned view is a copy made when c is pressed, and doesn't follow the session. It says how many values were taken out, that names weren't looked for (the privacy model isn't in ct yet), and how many rows may still have a secret. If gitleaks can't run, it says why and shows none of the text. With COMMONTRACES_GITLEAKS=off it shows the text and says in red that gitleaks is off.
 - The first cleaning fetches gitleaks, 8 MB from github.com, unless COMMONTRACES_OFFLINE is set. It is checked against its hash and kept in ct's cache folder.
 - A session in a file over 256 MB isn't cleaned for the view. It would take some eight times that in memory, and a trace can be 25 MB.
+- s in the list looks for words in every session. Only the ones that have them stay listed, the newest first, and opening one goes to the place. Sessions that change are looked at again while the search is on.
+- The sessions of an OpenCode or Goose database are searched in one pass over its rows, in 16 parts. Opening them one by one took minutes for 3,000. This reads through SQLite, so a database does go through the system's cache.
+- Rows are moved with scroll regions only where one area fills the screen, under 100 columns. CT_SCROLL_REGIONS=off turns that off. It hasn't been tried in Rex on a screen.
+- After a character that terminals disagree about, the cells it may have covered are made blank. At the end of a title in the list that isn't done, because the reader is beside it.
+- The optional run of the same sequences in Rex hasn't been done.
 - On Linux, when the system has no more inotify watches to give, the check every 2 s for the list and every second for the open session does the work.
 - A catalog over 16 MB is read, not mapped: mapping a file needs unsafe code, which this workspace forbids. That is about 45,000 sessions.
 - A session whose file has only grown keeps its title on the screen while the title is read again. Without that, the row of a running session would flicker.
@@ -89,6 +93,17 @@ The viewer, on a pty of 120x40, from a key to the last byte of the screen that a
 | The same in a session of 5,000 rows | 14 ms | 20 ms |
 | Memory after that: the 1 GB file, and the database of 189 MB | 98 MB, 334 MB | |
 
+| Viewer, stage 5 | |
+|---|---|
+| Search in all 13,002 sessions, 2.4 GB with the database, for words that none has | 0.38 to 0.48 s |
+| The same for words that are only in the 1 GB session, to its line in the list | 79 to 95 ms |
+| The same for a common word, to the first session | 1 ms |
+| Memory at most, in ct bench, after all of it | 129 MB |
+| 220 random keys at 80x24: bytes sent with scroll regions, and without | 133 kB, 202 kB |
+| One line up in a session at 90x45: bytes in the middle frame | 148 |
+
+These files were in the disk cache. How fast it is from the disk isn't known yet: `ct bench` on a machine that hasn't read its sessions lately tells.
+
 | Cleaning a Claude Code session, with gitleaks (once each) | Rust, from c to the screen | Python, prep() alone |
 |---|---|---|
 | 1 MB | 0.25 s | 0.42 s |
@@ -97,7 +112,7 @@ The viewer, on a pty of 120x40, from a key to the last byte of the screen that a
 
 Both took out the same number of values: 34, 356 and 1,782.
 
-On the test laptop, with some thousands of real sessions, after stage 3: first screen with everything checked 36 ms; without a catalog 32 ms, live at 69 ms, all titles at 454 ms. Moving one down shows the preview in 2.4 ms median, 23 ms worst. Every live change showed in under 15 ms. 1.5% of a core when idle.
+On the test laptop, with some thousands of real sessions, after stage 3: first screen with everything checked 36 ms; without a catalog 32 ms, live at 69 ms, all titles at 454 ms. Moving one down shows the preview in 2.4 ms median, 23 ms worst. Every live change showed in under 15 ms. 1.5% of a core when idle. After stage 4: a session of 3.5 MB cleaned in 0.37 s, and each of 96 OpenCode sessions opened in 4.9 ms median, 79 ms worst.
 
 What made a first run slow: to tell which sessions of OpenCode and Goose are empty, the Python measures every message in their databases, and so did ct. On the 1.3 GB database that took 456 ms with the file cached. The viewer asks for one row of each session and takes its title and folder in the same question: 16 ms. `ct bench` prints the time each source takes on a machine.
 

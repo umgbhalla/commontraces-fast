@@ -171,6 +171,56 @@ impl Query {
         })
     }
 
+    /// Whether it is anywhere in some rows of a file. They are looked through on this thread, from the end, until it is.
+    pub(super) fn is_in(
+        &self,
+        file: &File,
+        format: Format,
+        rows: Range<u64>,
+        buffers: &mut Buffers,
+        stop: &(impl Fn() -> bool + Sync),
+    ) -> std::io::Result<bool> {
+        let (looked, mut hi) = (Mutex::new(HashSet::new()), rows.end);
+        while hi > rows.start && !stop() {
+            let lo = hi.saturating_sub(CHUNK).max(rows.start);
+            let part = Part { file, format, rows: &rows, lo, hi, looked: &looked };
+            if !self.in_part(&part, buffers)?.is_empty() {
+                return Ok(true);
+            }
+            hi = lo;
+        }
+        Ok(false)
+    }
+
+    /// Whether it is in some whole lines.
+    pub(super) fn is_in_lines(&self, format: Format, lines: &[u8], buffers: &mut Buffers) -> bool {
+        let mut hits = Vec::new();
+        let mut has = |line: &[u8]| {
+            self.in_row(format, "", line, 0, &mut hits);
+            !hits.is_empty()
+        };
+        if self.raw.needle().is_empty() {
+            return lines.split_inclusive(|b| *b == b'\n').any(has);
+        }
+        let small = &mut buffers.small;
+        if self.folds {
+            small.clear();
+            small.extend_from_slice(lines);
+            small.make_ascii_lowercase();
+        }
+        let swept: &[u8] = if self.folds { small } else { lines };
+        let mut at = 0;
+        while let Some(i) = self.raw.find(&swept[at..]).map(|i| at + i) {
+            let start = memrchr(b'\n', &lines[..i]).map_or(0, |n| n + 1);
+            let end = memchr(b'\n', &lines[i..]).map_or(lines.len(), |n| i + n + 1);
+            if has(&lines[start..end]) {
+                return true;
+            }
+            at = end;
+        }
+        false
+    }
+
     fn in_part(&self, p: &Part, buffers: &mut Buffers) -> std::io::Result<Vec<Thing>> {
         let mut hits = Vec::new();
         let raw = self.raw.needle().len();
@@ -242,7 +292,7 @@ impl Query {
 }
 
 #[derive(Default)]
-struct Buffers {
+pub(super) struct Buffers {
     read: Vec<u8>,
     small: Vec<u8>,
 }

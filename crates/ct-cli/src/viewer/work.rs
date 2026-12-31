@@ -183,6 +183,8 @@ pub enum Msg {
     /// The databases that couldn't be read, and why.
     Skipped(Vec<String>),
     Labels(Vec<(Arc<str>, Label)>),
+    /// How far the search in all sessions has come.
+    Found(super::find::Found),
     Read(u64, Answer),
     /// The terminal is gone, or a signal said to stop.
     Stop,

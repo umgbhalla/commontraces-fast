@@ -2,7 +2,7 @@
 //! What has changed since is kept beside it, and the two are merged for the screen.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -39,6 +39,8 @@ pub struct List {
     /// Something has changed since shown was worked out.
     stale: bool,
     pub filter: String,
+    /// The sessions a search in all of them has found, while there is one. The rest aren't shown.
+    found: Option<HashSet<Arc<str>>>,
     /// The picked session stays picked wherever it moves to.
     picked: Option<Arc<str>>,
     position: usize,
@@ -186,7 +188,12 @@ impl List {
             sweep(c, 0..c.len(), &words)
         };
         old.retain(|i| !self.dead[*i as usize]);
-        let fits = |i: &Item| !i.gone && words.iter().all(|w| w.find(i.key.as_bytes()).is_some());
+        if let Some(found) = &self.found {
+            let found: HashSet<usize> = found.iter().filter_map(|n| c.find(n)).collect();
+            old.retain(|i| found.contains(&(*i as usize)));
+        }
+        let was_found = |i: &Item| self.found.as_ref().is_none_or(|f| f.contains(&i.row.name));
+        let fits = |i: &Item| !i.gone && was_found(i) && words.iter().all(|w| w.find(i.key.as_bytes()).is_some());
         let mut new: Vec<usize> = (0..self.newer.len()).filter(|i| fits(&self.newer[*i])).collect();
         let order = |i: usize| (std::cmp::Reverse(self.newer[i].row.stamp.mtime), &self.newer[i].row.name);
         new.sort_unstable_by(|a, b| order(*a).cmp(&order(*b)));
@@ -215,6 +222,48 @@ impl List {
         (self.total, self.left) = (total, left);
         self.find_picked();
         self.keep_in_sight();
+    }
+
+    /// Show only what a search finds, which is nothing so far. Or all of them again.
+    pub fn only_found(&mut self, only: bool) {
+        self.found = only.then(HashSet::new);
+        self.stale = true;
+        if only {
+            (self.top, self.position, self.picked) = (0, 0, None);
+        }
+    }
+
+    /// How many sessions the search has found.
+    #[must_use]
+    pub fn count_found(&self) -> usize {
+        self.found.as_ref().map_or(0, HashSet::len)
+    }
+
+    pub fn found(&mut self, new: Vec<Arc<str>>, lost: &[Arc<str>]) {
+        if let Some(f) = self.found.as_mut().filter(|_| !new.is_empty() || !lost.is_empty()) {
+            f.extend(new);
+            f.retain(|n| !lost.contains(n));
+            self.stale = true;
+        }
+    }
+
+    /// Every session and the size of its file: the ones that are shown, and then the rest.
+    #[must_use]
+    pub fn everything(&self) -> Vec<(Arc<str>, u64)> {
+        let shown: HashSet<u32> = self.shown.iter().copied().collect();
+        let alive = |i: &u32| match (*i as usize).checked_sub(self.catalog.len()) {
+            Some(n) => !self.newer[n].gone,
+            None => !self.dead[*i as usize],
+        };
+        let mut rest: Vec<u32> = (0..u32::try_from(self.catalog.len() + self.newer.len()).unwrap_or(u32::MAX))
+            .filter(|i| alive(i) && !shown.contains(i))
+            .collect();
+        let stamp = |i: u32| match (i as usize).checked_sub(self.catalog.len()) {
+            Some(n) => self.newer[n].row.stamp,
+            None => self.catalog.stamp(i as usize),
+        };
+        rest.sort_by_key(|i| std::cmp::Reverse(stamp(*i).mtime));
+        self.shown.iter().copied().chain(rest).map(|i| (self.name(i).into(), stamp(i).size)).collect()
     }
 
     pub fn set_filter(&mut self, filter: String) {

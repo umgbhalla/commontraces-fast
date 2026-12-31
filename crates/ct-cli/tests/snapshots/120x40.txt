@@ -1,0 +1,123 @@
+== list
+ 4 sessions   live                                                                                     raw, on this Mac
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ now  claude   ~/hub/atlas      Fix the parser so emp…
+ 1h   claude   ~/hub/atlas      why does search miss …    you  1 Dec 12:04
+ 4h   claude   ~/hub/atlas      decode the flash dump     Fix the parser so empty input is an error, not an empty list.
+ 10h  claude   ~/hub/atlas      a title in 中文 that …    The tests should say so too.
+
+                                                          claude  1 Dec 12:04
+                                                          The guard runs before the check for empty input.
+
+                                                              if s.is_empty() { return Err(Empty) }
+
+                                                          I'll move it 上 and run the tests.
+                                                          > Bash  cargo test -p parser                           ok 2.0s
+
+                                                          Done: 12 tests pass.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ enter opens   / filters   s looks in all of them   ? keys   q quits   100% of 5 rows   following
+== reader
+ 4 sessions   live                                                                                     raw, on this Mac
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ now  claude   ~/hub/atlas      Fix the parser so emp…
+ 1h   claude   ~/hub/atlas      why does search miss …    you  1 Dec 12:04
+ 4h   claude   ~/hub/atlas      decode the flash dump     Fix the parser so empty input is an error, not an empty list.
+ 10h  claude   ~/hub/atlas      a title in 中文 that …    The tests should say so too.
+
+                                                          claude  1 Dec 12:04
+                                                          The guard runs before the check for empty input.
+
+                                                              if s.is_empty() { return Err(Empty) }
+
+                                                          I'll move it 上 and run the tests.
+                                                          > Bash  cargo test -p parser                           ok 2.0s
+
+                                                        │ Done: 12 tests pass.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ enter opens a line   g G ends   ? keys   q back   100% of 5 rows   following
+== keys
+ 4 sessions   live                                                                                     raw, on this Mac
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  up down, j k    move
+  space, b        a page on, a page back
+  g, G            to the start, to the end
+  enter           list: open the session.  reader: open a call or a long text
+  backspace       reader: fold it again
+  /               reader: look for words in the session, in one text at a time
+  n, N            reader: on to the next place with them, back to the one before
+  [, ]            reader: back to what you said before this, or on
+  c               reader: as it would be shared, private values taken out
+  f               reader: stay at the end as more is said, or stop
+  tab             to the list, to the reader
+  /               list: filter by agent, folder and title, on every word
+  s               list: only the sessions in which these words were said
+  esc             end the search, clear the filter, or go back
+  q               back, and from the list: quit
+  ctrl-c          quit
+  mouse           the wheel scrolls, a click picks. shift or option selects
+  ?               these keys
+                  Quotes and \ are found in texts and calls, not in packed JSON.
+                  Only the cleaned view is clean. Nothing leaves this machine.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ any key closes this

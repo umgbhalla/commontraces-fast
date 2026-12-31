@@ -261,7 +261,7 @@ impl Text {
     /// The bytes that show it on one row. column is where the row starts on the screen, from 0.
     #[must_use]
     pub fn line(&self, column: usize, colour: bool) -> Arc<str> {
-        self.encode(0..self.s.len(), column, colour).into()
+        self.encode(0..self.s.len(), column, None, colour).into()
     }
 
     /// The bytes for each row of it at a width, and whether something in the row is marked. An empty line is one
@@ -270,11 +270,12 @@ impl Text {
     pub fn wrapped(&self, width: usize, column: usize, colour: bool) -> Vec<(Arc<str>, bool)> {
         self.rows(width)
             .into_iter()
-            .map(|r| (self.encode(r.clone(), column, colour).into(), self.has_mark(&r)))
+            .map(|r| (self.encode(r.clone(), column, Some(column + width), colour).into(), self.has_mark(&r)))
             .collect()
     }
 
-    fn encode(&self, at: Range<usize>, column: usize, colour: bool) -> String {
+    /// right is where the place for it ends, when nothing else is drawn before that.
+    fn encode(&self, at: Range<usize>, column: usize, right: Option<usize>, colour: bool) -> String {
         let mut out = String::with_capacity(at.len() + 16);
         let (mut from, mut col, mut styled) = (0, column, false);
         for &(end, style) in &self.runs {
@@ -294,17 +295,28 @@ impl Text {
                 continue;
             }
             // After what terminals may show in another width, say which column comes next.
-            let mut off = false;
+            // It may have been drawn wider than it is: what comes after it is made blank first.
+            let (mut off, mut wider) = (false, 0);
+            let anchor = |out: &mut String, col: usize, wider: usize| {
+                let _ = write!(out, "\x1b[{}G", col + 1);
+                let blank = right.map_or(0, |r| r.saturating_sub(col).min(wider));
+                if blank > 0 {
+                    let _ = write!(out, "\x1b[{blank}X");
+                }
+            };
             for c in clusters(said) {
                 if off && !c.unsure {
-                    let _ = write!(out, "\x1b[{}G", col + 1);
+                    anchor(&mut out, col, std::mem::take(&mut wider));
+                }
+                if c.unsure {
+                    wider += (2 * said[c.at.clone()].chars().count()).saturating_sub(c.width);
                 }
                 out.push_str(&said[c.at]);
                 col += c.width;
                 off = c.unsure;
             }
             if off {
-                let _ = write!(out, "\x1b[{}G", col + 1);
+                anchor(&mut out, col, wider);
             }
         }
         if styled {
