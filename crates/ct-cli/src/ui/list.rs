@@ -45,6 +45,11 @@ impl Store {
     }
 
     #[must_use]
+    pub fn has(&self, harness: &str) -> bool {
+        self.by_harness.iter().any(|(h, all)| h.name() == harness && !all.is_empty())
+    }
+
+    #[must_use]
     pub fn get(&self, id: &str) -> Option<&Arc<SessionInfo>> {
         self.by_id.get(id)
     }

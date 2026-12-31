@@ -548,11 +548,9 @@ impl App {
                     t.add(Style::DIM, "   with ").add(Style::ACCENT, &l.filter);
                     t.add(Style::DIM, &format!("   {}", commas(l.shown.len())));
                 }
-                let trouble = self.trouble.values().map(Vec::len).sum::<usize>();
-                let right = match trouble {
-                    0 => Text::new(),
-                    n => Text::of(Style::BAD, &format!("{n} can't be read: ct doctor")),
-                };
+                // a harness that has no sessions because of it; ct doctor tells of the rest
+                let trouble = self.trouble.iter().find(|(h, t)| !t.is_empty() && !self.store.has(h));
+                let right = trouble.map_or_else(Text::new, |(_, t)| Text::of(Style::BAD, &t[0]));
                 (t, right)
             }
             Some(Screen::Page(p)) => {
@@ -585,8 +583,11 @@ impl App {
         };
         if self.size.0 >= 100 {
             if let Some(start) = s.started {
+                // the time it was at work, not the days it lay open
+                let worked: f64 = p.turns.iter().filter_map(|t| t.took).sum();
                 let end = if status == Status::Running { now } else { s.updated };
-                t.add(Style::DIM, "  ").add(Style::DIM, &took((end - start).max(0.0)));
+                let all = if worked > 0.0 { worked } else { (end - start).max(0.0) };
+                t.add(Style::DIM, "  ").add(Style::DIM, &took(all));
             }
             if let Some(n) = s.tokens {
                 t.add(Style::DIM, &format!("  {} tokens", tokens(n)));

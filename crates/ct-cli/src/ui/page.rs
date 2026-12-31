@@ -194,7 +194,10 @@ impl Page {
             self.picked = picked.unwrap_or(0);
             self.top = (top.unwrap_or(self.picked), if top.is_some() { self.top.1 } else { 0 });
         } else {
-            (self.picked, self.top) = (0, (0, 0));
+            // what the harness told the model comes before the first prompt, and is there to scroll up to
+            let first = self.shown.iter().position(|i| render::is_prompt(&self.steps[*i])).unwrap_or(0);
+            (self.picked, self.top) = (first, (first, usize::from(first > 0)));
+            self.settle();
         }
     }
 
@@ -745,7 +748,7 @@ mod tests {
         let mut p = Page::new(1, Arc::default(), std::sync::mpsc::channel().0, "", false.into());
         p.place(80, 10, 0, 0.0);
         let long: String = (0..60).map(|i| format!("- line {i}\n")).collect();
-        let steps = vec![step(0, said(Who::Agent, &long)), step(1, said(Who::Person, "thanks"))];
+        let steps = vec![step(0, said(Who::Agent, &long)), step(1, said(Who::Agent, "done"))];
         p.take(Answer::Part(Part::All { steps, turns: vec![], totals: Totals::default() }));
         p.walk(true);
         assert_eq!(picked(&p), "0");
