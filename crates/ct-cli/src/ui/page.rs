@@ -5,10 +5,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use ct_trace::text::has;
 use ct_trace::{Part, Picture, SessionInfo, Status, Step, Totals, Turn, What, Who};
 
 use super::list::{Store, lasted};
 use super::load::{Answer, Ask};
+use super::notes::Notes;
 use super::render::{self, Line, Look};
 use crate::viewer::text::{Colours, Style, Text};
 
@@ -28,6 +30,65 @@ pub enum Kind {
     Edit,
     Failure,
     Agent,
+    Marked,
+}
+
+/// Which steps are shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Only {
+    #[default]
+    All,
+    Said,
+    Ran,
+    Edited,
+    Looked,
+    Agents,
+    Failed,
+    Marked,
+}
+
+impl Only {
+    #[must_use]
+    pub fn of(key: char) -> Option<Only> {
+        let all =
+            [Only::All, Only::Said, Only::Ran, Only::Edited, Only::Looked, Only::Agents, Only::Failed, Only::Marked];
+        all.get(key.to_digit(10)? as usize).copied()
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Only::All => "everything",
+            Only::Said => "what was said",
+            Only::Ran => "commands",
+            Only::Edited => "edits",
+            Only::Looked => "reads and searches",
+            Only::Agents => "agents",
+            Only::Failed => "failures",
+            Only::Marked => "marked steps",
+        }
+    }
+
+    fn has(self, step: &Step, notes: &Notes) -> bool {
+        match self {
+            Only::All => true,
+            Only::Said => matches!(step.what, What::Said { .. } | What::Asked { .. }),
+            Only::Ran => matches!(step.what, What::Ran { .. } | What::Tool { .. }),
+            Only::Edited => is(step, Kind::Edit),
+            Only::Looked => matches!(step.what, What::Read { .. } | What::Searched { .. } | What::Web { .. }),
+            Only::Agents => is(step, Kind::Agent),
+            Only::Failed => is(step, Kind::Failure),
+            Only::Marked => notes.contains_key(&step.id),
+        }
+    }
+}
+
+/// What is to be picked when it is there.
+#[derive(Clone, Debug)]
+pub enum Sought {
+    /// The step that started an agent or a run.
+    Agent(String),
+    Step(String),
 }
 
 fn is(step: &Step, kind: Kind) -> bool {
@@ -36,6 +97,8 @@ fn is(step: &Step, kind: Kind) -> bool {
         Kind::Edit => matches!(step.what, What::Edited { .. }),
         Kind::Failure => step.status == Status::Failed,
         Kind::Agent => matches!(step.what, What::Agent { .. } | What::Workflow { .. }),
+        // the page knows
+        Kind::Marked => false,
     }
 }
 
@@ -82,6 +145,10 @@ pub struct Page {
     lines: HashMap<usize, Rc<Vec<Arc<str>>>>,
     /// The steps with code that has no colours yet, and how far the colours were then.
     waiting: HashSet<usize>,
+    /// The first line of each drawn step that has the words that are looked for.
+    hits: HashMap<usize, usize>,
+    /// The step whose line with the words is to be shown when all of it is there.
+    reveal: Option<String>,
     colours_turn: u64,
     /// Columns, rows, and the first column on the screen.
     area: (usize, usize, usize),
@@ -94,8 +161,13 @@ pub struct Page {
     pub everything: bool,
     raw: Option<Raw>,
     pub words: String,
-    /// The agent whose step is to be picked when it is there.
-    sought: Option<String>,
+    sought: Option<Sought>,
+    pub only: Only,
+    /// Not a session but what one came to.
+    pub is_review: bool,
+    pub notes: Notes,
+    /// The steps with the words in texts that aren't here.
+    found: HashSet<String>,
     now: f64,
 }
 
@@ -118,6 +190,8 @@ impl Page {
             drawn: HashMap::new(),
             lines: HashMap::new(),
             waiting: HashSet::new(),
+            hits: HashMap::new(),
+            reveal: None,
             colours_turn: 0,
             area: (80, 20, 0),
             colour,
@@ -127,6 +201,10 @@ impl Page {
             raw: None,
             words: String::new(),
             sought: None,
+            only: Only::All,
+            is_review: false,
+            notes: Notes::new(),
+            found: HashSet::new(),
             now: 0.0,
         }
     }
@@ -146,11 +224,33 @@ impl Page {
                 if let Some(i) = self.steps.iter().rposition(|s| s.id == step.id) {
                     self.steps[i] = *step;
                     self.forget(i);
+                    if self.reveal.is_some() && self.reveal == self.step().map(|s| s.id.clone()) {
+                        self.show_hit(false);
+                    }
                 }
             }
             Answer::Raw(id, records) => {
                 if self.step().is_some_and(|s| s.id == id) {
                     self.raw = Some(Raw { lines: laid_out(&records), top: 0 });
+                }
+            }
+            Answer::Notes(notes) => {
+                self.notes = notes;
+                self.forget_all();
+                if self.only == Only::Marked {
+                    self.keep_picked(Page::choose_shown);
+                }
+            }
+            Answer::Found(words, ids) => {
+                if words == self.words.to_lowercase() {
+                    let n = ids.len();
+                    self.found = ids.into_iter().collect();
+                    let here = self.step().is_some_and(|s| self.has(s));
+                    if n > 0 && !here {
+                        let _ = self.next_found(true) || self.next_found(false);
+                    }
+                    let is_anywhere = n > 0 || here;
+                    return (!is_anywhere).then(|| "nothing in this session has these words".to_owned());
                 }
             }
             Answer::Said(what) => return Some(what).filter(|w| !w.is_empty()),
@@ -270,23 +370,30 @@ impl Page {
         self.steps.iter().filter_map(named).collect()
     }
 
-    /// Go to the step that started an agent, now or when it is read.
-    pub fn seek(&mut self, agent: String) {
-        self.sought = Some(agent);
+    /// Go to a step, now or when it is read.
+    pub fn seek(&mut self, what: Sought) {
+        self.sought = Some(what);
         self.go_sought();
     }
 
     fn go_sought(&mut self) {
-        let Some(id) = &self.sought else { return };
-        let run = id.rsplit('/').next().unwrap_or(id);
-        let is_it = |s: &Step| match &s.what {
-            What::Agent { verb, sessions, .. } => verb == "started" && sessions.contains(id),
-            What::Workflow { run: r, .. } => r == run,
+        let Some(sought) = &self.sought else { return };
+        let is_it = |s: &Step| match (sought, &s.what) {
+            (Sought::Step(id), _) => s.id == *id,
+            (Sought::Agent(id), What::Agent { verb, sessions, .. }) => verb == "started" && sessions.contains(id),
+            (Sought::Agent(id), What::Workflow { run, .. }) => run == id,
             _ => false,
         };
-        if let Some(at) = self.shown.iter().position(|i| is_it(&self.steps[*i])) {
+        if let Some(at) = self.steps.iter().position(is_it) {
             self.sought = None;
-            self.go(at);
+            if !self.shown.contains(&at) {
+                self.only = Only::All;
+                self.choose_shown();
+                self.forget_all();
+            }
+            self.go(self.shown.partition_point(|i| *i < at));
+            self.top = (self.picked, 0);
+            self.settle();
         } else if self.state == State::Ready {
             self.sought = None;
         }
@@ -300,16 +407,42 @@ impl Page {
 
     fn choose_shown(&mut self) {
         let all = self.steps.iter().enumerate();
-        self.shown = all.filter(|(_, s)| self.everything || !is_quiet(s)).map(|(i, _)| i).collect();
+        let fits = |s: &Step| (self.everything || !is_quiet(s)) && self.only.has(s, &self.notes);
+        self.shown = all.filter(|(_, s)| fits(s)).map(|(i, _)| i).collect();
+    }
+
+    /// Change what is shown, and stay as near as can be.
+    fn keep_picked(&mut self, change: impl FnOnce(&mut Page)) {
+        let at = self.shown.get(self.picked).copied().unwrap_or(0);
+        change(self);
+        self.forget_all();
+        self.top = (0, 0);
+        self.go(self.shown.partition_point(|i| *i < at));
+    }
+
+    /// Show only some of the steps.
+    pub fn show_only(&mut self, only: Only) {
+        self.raw = None;
+        self.keep_picked(|p| {
+            p.only = only;
+            p.choose_shown();
+        });
+    }
+
+    /// The steps that a review is about.
+    #[must_use]
+    pub fn for_review(&self) -> (Vec<Step>, Vec<String>) {
+        let steps = self.steps.iter().filter(|s| super::review::matters(s) && !s.aside);
+        let starts = self.turns.iter().map(|t| self.steps.get(t.first).map(|s| s.id.clone()).unwrap_or_default());
+        (steps.cloned().collect(), starts.collect())
     }
 
     /// Show what says nothing too, or not any more.
     pub fn toggle_everything(&mut self) {
-        let at = self.shown.get(self.picked).copied().unwrap_or(0);
-        self.everything = !self.everything;
-        self.forget_all();
-        self.choose_shown();
-        self.go(self.shown.partition_point(|i| *i < at));
+        self.keep_picked(|p| {
+            p.everything = !p.everything;
+            p.choose_shown();
+        });
     }
 
     #[must_use]
@@ -350,12 +483,14 @@ impl Page {
         self.drawn.clear();
         self.lines.clear();
         self.waiting.clear();
+        self.hits.clear();
     }
 
     /// Draw a step again. Whether there is an empty line after it may change too.
     fn forget(&mut self, i: usize) {
         self.drawn.remove(&i);
         self.lines.remove(&i);
+        self.hits.remove(&i);
         if let Some(next) = self.shown.get(self.shown.partition_point(|s| *s <= i)) {
             self.lines.remove(next);
         }
@@ -388,17 +523,25 @@ impl Page {
         // a bug in drawing one step costs that step
         let drawn = crate::guard::safely(|| render::step(step, &look))
             .unwrap_or_else(|bug| vec![Line::from(Text::of(Style::BAD, &bug).cut(look.width))]);
+        let mut drawn = drawn;
+        if let Some(note) = self.notes.get(&step.id) {
+            drawn.extend(note_lines(note, look.width));
+        }
         if drawn.iter().any(|l| l.waits) {
             self.waiting.insert(i);
         }
         let words = self.words.to_lowercase();
-        let line = |mut l: Line| {
+        let mut hit = None;
+        let line = |(n, mut l): (usize, Line)| {
             if !words.is_empty() {
-                l.text.mark(&places(l.text.as_str(), &words));
+                let at = places(l.text.as_str(), &words);
+                hit = hit.or((!at.is_empty()).then_some(n));
+                l.text.mark(&at);
             }
             l.text.line(column + 2, self.colour)
         };
-        let out: Rc<Vec<_>> = Rc::new(drawn.into_iter().map(line).collect());
+        let out: Rc<Vec<_>> = Rc::new(drawn.into_iter().enumerate().map(line).collect());
+        self.hits.extend(hit.map(|n| (i, n)));
         self.drawn.insert(i, Rc::clone(&out));
         out
     }
@@ -585,17 +728,52 @@ impl Page {
 
     /// Go to the next of a kind, or the one before. False when there is none.
     pub fn jump(&mut self, kind: Kind, down: bool) -> bool {
-        self.jump_to(down, |s| is(s, kind))
+        if kind == Kind::Marked {
+            return self.jump_to(down, |p, s| p.notes.contains_key(&s.id));
+        }
+        self.jump_to(down, |_, s| is(s, kind))
+    }
+
+    /// Show the line of the picked step with the words. A closed step that has them further down is opened.
+    fn show_hit(&mut self, may_open: bool) {
+        let Some(&i) = self.shown.get(self.picked) else { return };
+        let all = self.lines(self.picked).len();
+        let Some(&hit) = self.hits.get(&i) else {
+            if may_open && !self.open.contains(&self.steps[i].id) {
+                self.reveal = Some(self.steps[i].id.clone());
+                self.open.insert(self.steps[i].id.clone());
+                self.ask(Ask::Full(self.steps[i].clone()));
+                self.forget(i);
+                self.show_hit(false);
+            }
+            return;
+        };
+        self.reveal = None;
+        // the empty line above it counts too
+        let line = hit + all - self.drawn(i).len();
+        let above = self.area.1 / 3;
+        self.top = (self.picked, line.saturating_sub(above));
+        self.settle();
+    }
+
+    /// Whether a step has the words that are looked for, in what is here of it or in what isn't.
+    fn has(&self, step: &Step) -> bool {
+        let words = self.words.to_lowercase();
+        let noted = self.notes.get(&step.id).is_some_and(|n| has(n, &words));
+        noted || self.found.contains(&step.id) || step.any_text(&mut |t| has(t, &words))
     }
 
     /// The next step with the words that are looked for.
     pub fn next_found(&mut self, down: bool) -> bool {
-        let words = self.words.to_lowercase();
-        !words.is_empty() && self.jump_to(down, |s| has(s, &words))
+        let there = !self.words.is_empty() && self.jump_to(down, Page::has);
+        if there {
+            self.show_hit(true);
+        }
+        there
     }
 
-    fn jump_to(&mut self, down: bool, fits: impl Fn(&Step) -> bool) -> bool {
-        let fits = |at: &usize| fits(&self.steps[self.shown[*at]]);
+    fn jump_to(&mut self, down: bool, fits: impl Fn(&Page, &Step) -> bool) -> bool {
+        let fits = |at: &usize| fits(self, &self.steps[self.shown[*at]]);
         let found = if down {
             (self.picked + 1..self.shown.len()).find(fits)
         } else {
@@ -612,9 +790,41 @@ impl Page {
 
     pub fn look_for(&mut self, words: String) -> bool {
         self.words = words;
+        self.found.clear();
         self.forget_all();
-        let here = self.step().is_some_and(|s| has(s, &self.words.to_lowercase()));
-        self.words.is_empty() || here || self.next_found(true) || self.next_found(false)
+        if self.words.is_empty() {
+            return true;
+        }
+        // texts that are cut here are looked through where all of them is
+        let cut: Vec<Step> = self.steps.iter().filter(|s| s.is_cut() && !self.has(s)).cloned().collect();
+        let asked = !cut.is_empty();
+        if asked {
+            self.ask(Ask::Find(self.words.to_lowercase(), cut));
+        }
+        let here = self.step().is_some_and(|s| self.has(s));
+        if here {
+            self.show_hit(true);
+        }
+        here || self.next_found(true) || self.next_found(false) || asked
+    }
+
+    /// Mark the picked step, or take its mark away.
+    pub fn mark(&mut self) {
+        let Some(id) = self.step().map(|s| s.id.clone()) else { return };
+        let note = if self.notes.contains_key(&id) { None } else { Some(String::new()) };
+        self.ask(Ask::Mark(id, note));
+    }
+
+    pub fn write_note(&mut self, note: String) {
+        if let Some(s) = self.step() {
+            self.ask(Ask::Mark(s.id.clone(), Some(note.trim().to_owned())));
+        }
+    }
+
+    /// What is written on the picked step.
+    #[must_use]
+    pub fn note(&self) -> String {
+        self.step().and_then(|s| self.notes.get(&s.id)).cloned().unwrap_or_default()
     }
 
     /// Open the picked step or close it. All of its texts are asked for.
@@ -733,9 +943,17 @@ fn places(text: &str, words: &str) -> Vec<std::ops::Range<usize>> {
     low.match_indices(words).map(|(i, w)| i..i + w.len()).collect()
 }
 
-/// Whether a step has these words, which are in lower case, anywhere in what is kept of it.
-fn has(step: &Step, words: &str) -> bool {
-    format!("{:?}", step.what).to_lowercase().contains(words)
+/// A mark, and what is written on it.
+fn note_lines(note: &str, width: usize) -> Vec<Line> {
+    const INDENT: usize = 12;
+    let note = if note.is_empty() { "marked" } else { note };
+    let rows = Text::of(Style::ACCENT, note).split(width.saturating_sub(INDENT + 2).max(1));
+    let line = |(i, r): (usize, &Text)| {
+        let mut t = Text::of(Style::ACCENT.and(Style::BOLD), if i == 0 { "          * " } else { "            " });
+        t.append(r);
+        Line::from(t.cut(width))
+    };
+    rows.iter().enumerate().map(line).collect()
 }
 
 /// Records with a line for each value.
@@ -828,6 +1046,40 @@ mod tests {
         assert!(p.look_for("answer 33".into()) && picked(&p) == "33");
         p.toggle_everything();
         assert_eq!((picked(&p), p.at().1), ("33", 50));
+    }
+
+    #[test]
+    fn only_some_steps_marks_and_words_that_are_elsewhere() {
+        let mut p = page(50);
+        p.jump(Kind::Failure, true);
+        p.show_only(Only::Failed);
+        assert!((0..9).all(|_| p.step().is_some_and(|s| s.status == Status::Failed) || p.jump(Kind::Failure, true)));
+        p.take(Answer::Notes(Notes::from([("20".into(), "why this?".into())])));
+        p.show_only(Only::Marked);
+        assert_eq!((picked(&p), p.at().1, p.note()), ("20", 1, "why this?".into()));
+        assert!(p.rows().iter().any(|r| r.1.contains("why this?")));
+        p.show_only(Only::All);
+        p.end(false);
+        assert!(p.jump(Kind::Marked, true) && picked(&p) == "20");
+        assert!(p.look_for("why THIS".into()) && picked(&p) == "20");
+        assert!(!p.look_for("nowhere to be seen".into()));
+        p.take(Answer::Found("nowhere to be seen".into(), vec!["33".into()]));
+        assert_eq!(picked(&p), "33");
+        p.show_only(Only::Marked);
+        p.seek(Sought::Step("7".into()));
+        assert_eq!((picked(&p), p.only), ("7", Only::All));
+    }
+
+    #[test]
+    fn words_in_a_closed_step_open_it() {
+        let mut p = page(4);
+        let text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let what = What::Read { paths: vec!["a".into()], lines: None, text: text.as_str().into(), pictures: vec![] };
+        let mut steps = some(4);
+        steps.push(step(4, what));
+        p.take(Answer::Part(Part::All { steps, turns: vec![], totals: Totals::default() }));
+        assert!(p.look_for("line 33".into()) && picked(&p) == "4");
+        assert!(p.rows().iter().any(|r| r.1.contains("33")), "{:?}", p.rows());
     }
 
     #[test]

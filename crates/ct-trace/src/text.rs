@@ -71,6 +71,18 @@ pub fn one_line(text: &str, most: usize) -> String {
     out
 }
 
+/// Whether a text has these words in it, in upper or lower case. The words are in lower case.
+#[must_use]
+pub fn has(text: &str, words: &str) -> bool {
+    let (t, w) = (text.as_bytes(), words.as_bytes());
+    let Some(first) = w.first() else { return true };
+    if !words.is_ascii() {
+        return text.to_lowercase().contains(words);
+    }
+    let (low, up) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    memchr::memchr2_iter(low, up, t).any(|i| t.get(i..i + w.len()).is_some_and(|p| p.eq_ignore_ascii_case(w)))
+}
+
 /// The hunks of a unified diff. What comes before the first @@ is left out.
 #[must_use]
 pub fn hunks(diff: &str) -> Vec<crate::Hunk> {
@@ -108,6 +120,11 @@ mod tests {
         assert_eq!(b.head.lines().count() + b.cut_lines + b.tail.lines().count(), 1000);
         assert_eq!(Body::new(&"é".repeat(500), 101).len(), 1000);
         assert_eq!(one_line("  a\n b  c", 4), "a b ");
+    }
+
+    #[test]
+    fn words_in_a_text() {
+        assert!(has("Run the GATE", "the gate") && !has("the gat", "gate") && has("", "") && has("ÉTÉ", "é"));
     }
 
     #[test]

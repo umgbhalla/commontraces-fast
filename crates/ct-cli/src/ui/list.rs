@@ -18,6 +18,8 @@ pub struct Store {
     children: HashMap<String, Vec<Arc<SessionInfo>>>,
     /// The ones a person started, the newest first.
     main: Vec<Arc<SessionInfo>>,
+    /// How many marks each session has.
+    marks: HashMap<String, usize>,
     /// Goes up with every change.
     pub version: u64,
 }
@@ -42,6 +44,22 @@ impl Store {
             c.sort_by(|a, b| a.started.unwrap_or(a.updated).total_cmp(&b.started.unwrap_or(b.updated)));
         }
         self.version += 1;
+    }
+
+    pub fn marks(&mut self, marks: HashMap<String, usize>) {
+        self.marks = marks;
+        self.version += 1;
+    }
+
+    pub fn mark(&mut self, id: &str, marks: usize) {
+        if self.marks.get(id).copied().unwrap_or(0) != marks {
+            self.marks.insert(id.to_owned(), marks);
+            self.version += 1;
+        }
+    }
+
+    fn is_marked(&self, id: &str) -> bool {
+        self.marks.get(id).is_some_and(|n| *n > 0)
     }
 
     #[must_use]
@@ -111,7 +129,7 @@ pub fn title(s: &SessionInfo) -> &str {
     agent.filter(|a| !a.is_empty()).unwrap_or(&s.title)
 }
 
-fn fits(s: &SessionInfo, words: &[String]) -> bool {
+fn fits(s: &SessionInfo, marked: bool, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
@@ -123,8 +141,11 @@ fn fits(s: &SessionInfo, words: &[String]) -> bool {
     };
     let agent = s.agent.as_ref().map(|a| [a.name.as_str(), &a.kind, &a.phase]).unwrap_or_default();
     let archived = if s.archived { "archived" } else { "" };
+    let marked = if marked { "marked" } else { "" };
     let mut all = String::new();
-    for part in [harness, state, archived, &s.title, &s.folder, &s.branch, &s.model, &s.id].into_iter().chain(agent) {
+    for part in
+        [harness, state, archived, marked, &s.title, &s.folder, &s.branch, &s.model, &s.id].into_iter().chain(agent)
+    {
         all += part;
         all.push('\n');
     }
@@ -165,7 +186,7 @@ impl List {
                 &everything
             }
         };
-        self.shown = all.iter().filter(|s| fits(s, &words)).cloned().collect();
+        self.shown = all.iter().filter(|s| fits(s, store.is_marked(&s.id), &words)).cloned().collect();
         // at the top it stays at the top, and elsewhere on the same session
         let stay = picked.filter(|_| self.picked > 0 && !typed);
         self.picked = stay.and_then(|id| self.shown.iter().position(|s| s.id == id)).unwrap_or(0);
@@ -347,7 +368,11 @@ fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picke
         (if width >= 74 { 13 } else { 0 }, agents(store, s)),
     ];
     let used = 3 + 5 + 8 + folder + right.iter().map(|r| r.0).sum::<usize>();
-    let room = width.saturating_sub(used + 1);
+    let mut room = width.saturating_sub(used + 1);
+    if store.is_marked(&s.id) {
+        t.add(base.and(Style::ACCENT), "* ");
+        room = room.saturating_sub(2);
+    }
     let title = title(s);
     if title.is_empty() {
         t.add_cell(dim, "nothing said yet", room);

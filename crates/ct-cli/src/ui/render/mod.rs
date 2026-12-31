@@ -67,6 +67,13 @@ pub fn is_prompt(step: &Step) -> bool {
     matches!(step.what, What::Said { who: Who::Person, .. })
 }
 
+/// What was asked in a turn. What was pasted says more than that it was.
+#[must_use]
+pub fn asked(turn: &Turn) -> &str {
+    let pasted = turn.asked.strip_prefix("<pasted_content").and_then(|t| t.split_once('>')).map(|t| t.1.trim_start());
+    pasted.filter(|t| !t.is_empty()).unwrap_or(&turn.asked)
+}
+
 /// A turn on one line, for an outline: its number, what was asked, how it stands and how long it took.
 #[must_use]
 pub fn turn_line(turn: &Turn, number: usize, look: &Look) -> Line {
@@ -82,9 +89,7 @@ pub fn turn_line(turn: &Turn, number: usize, look: &Look) -> Line {
     end.add(Style::DIM, &time);
     let mut t = Text::of(Style::DIM, &format!("{number:>3} "));
     let room = look.width.saturating_sub(4 + end.width() + 1);
-    // what was pasted says more than that it was
-    let pasted = turn.asked.strip_prefix("<pasted_content").and_then(|t| t.split_once('>')).map(|t| t.1.trim_start());
-    let asked = pasted.filter(|t| !t.is_empty()).unwrap_or(&turn.asked);
+    let asked = asked(turn);
     let asked = if asked.is_empty() { (Style::DIM, "(nobody asked)") } else { (Style::PLAIN, asked) };
     t.add_cell(asked.0, asked.1, room).add(Style::PLAIN, " ").append(&end);
     t.cut(look.width).into()

@@ -1,6 +1,7 @@
 //! What is on the screen, and what each key does. It reads no files: the threads in load.rs do.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -9,8 +10,9 @@ use ct_trace::{Harness, Homes, SessionInfo, Status, What};
 
 use super::list::{List, Scope, Store, model, title};
 use super::load::{self, Answer, Ask, Msg};
-use super::page::{Kind, Page, State, pictures};
+use super::page::{Kind, Only, Page, Sought, State, pictures};
 use super::render::{Look, money, tokens, took, turn_line};
+use super::review::{Subject, origin};
 use crate::guard::safely;
 use crate::viewer::term::{Frame, Moving};
 use crate::viewer::text::{Colours, Style, Text};
@@ -30,6 +32,7 @@ enum Screen {
 enum Typing {
     Filter,
     Words,
+    Note,
 }
 
 pub struct App {
@@ -37,6 +40,8 @@ pub struct App {
     colour: Colours,
     home: String,
     homes: Homes,
+    /// The folder of marks and notes.
+    notes: PathBuf,
     to: Sender<Msg>,
     pub store: Store,
     trouble: BTreeMap<&'static str, Vec<String>>,
@@ -53,12 +58,20 @@ pub struct App {
 
 impl App {
     #[must_use]
-    pub fn new(homes: Homes, home: &str, to: Sender<Msg>, size: (usize, usize), colour: Colours) -> App {
+    pub fn new(
+        homes: Homes,
+        notes: PathBuf,
+        home: &str,
+        to: Sender<Msg>,
+        size: (usize, usize),
+        colour: Colours,
+    ) -> App {
         App {
             size,
             colour,
             home: home.into(),
             homes,
+            notes,
             to,
             store: Store::default(),
             trouble: BTreeMap::new(),
@@ -90,6 +103,12 @@ impl App {
             Some(Screen::Page(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether all of the open session is there.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.open_page().is_some_and(|p| p.state != State::Reading)
     }
 
     /// Whether there is a time on the screen that goes on.
@@ -152,6 +171,9 @@ impl App {
                 });
                 let Some(p) = page else { return };
                 let is_part = matches!(*answer, Answer::Part(_));
+                if let Answer::Notes(n) = &*answer {
+                    self.store.mark(&p.info.id, n.len());
+                }
                 if let Some(said) = p.take(*answer) {
                     self.note = Some(said);
                 }
@@ -159,6 +181,7 @@ impl App {
                     p.learn(&self.store, crate::listing::now());
                 }
             }
+            Msg::Marks(marks) => self.store.marks(marks),
             Msg::Dark(dark) => {
                 self.colour.dark = Some(dark);
                 for s in &mut self.screens {
@@ -174,7 +197,7 @@ impl App {
     fn open(&mut self, info: &Arc<SessionInfo>) {
         self.tell_shown(false);
         self.pages += 1;
-        let ask = load::open(&self.homes, info, self.pages, &self.to);
+        let ask = load::open(&self.homes, &self.notes, info, self.pages, &self.to);
         let page = Page::new(self.pages, Arc::clone(info), ask, &self.home, self.colour);
         self.screens.push(Screen::Page(page.into()));
     }
@@ -306,10 +329,15 @@ impl App {
     }
 
     fn end_typing(&mut self, what: Typing, text: String) {
-        if let (Typing::Words, Some(Screen::Page(p))) = (what, self.screens.last_mut())
-            && !p.look_for(text)
-        {
-            self.note = Some("nothing in this session has these words".into());
+        let Some(Screen::Page(p)) = self.screens.last_mut() else { return };
+        match what {
+            Typing::Filter => {}
+            Typing::Note => p.write_note(text),
+            Typing::Words => {
+                if !p.look_for(text) {
+                    self.note = Some("nothing in this session has these words".into());
+                }
+            }
         }
     }
 
@@ -361,6 +389,70 @@ impl App {
         self.screens.push(Screen::List(list.into()));
     }
 
+    /// What the open session came to, on a page of its own.
+    fn review(&mut self) {
+        let Some(p) = self.open_page() else { return };
+        let info = Arc::clone(&p.info);
+        if p.state != State::Ready || info.harness.is_none() || p.is_review {
+            self.note = Some("there is nothing to sum up yet".into());
+            return;
+        }
+        let mut agents = vec![];
+        let mut next = vec![info.id.clone()];
+        while let Some(id) = next.pop() {
+            for s in self.store.children(&id) {
+                next.push(s.id.clone());
+                agents.push(Arc::clone(s));
+            }
+        }
+        let (steps, starts) = p.for_review();
+        let n = p.totals.clone();
+        let worked: f64 = p.turns.iter().filter_map(|t| t.took).sum();
+        let mut facts = vec![format!("{} at work", took(worked))];
+        if n.input + n.output > 0 {
+            facts.push(format!(
+                "{} tokens in, {} of them cached, {} out",
+                tokens(n.input),
+                tokens(n.cached),
+                tokens(n.output)
+            ));
+        }
+        facts.extend(n.cost.or(info.cost).map(money));
+        let number = self.pages + 1;
+        let subject = Subject {
+            turns: p.turns.clone(),
+            notes: p.notes.clone(),
+            info: Arc::clone(&info),
+            facts: facts.join("   "),
+            steps,
+            starts,
+            agents,
+        };
+        p.ask(Ask::Review(number, subject.into()));
+        self.pages = number;
+        self.tell_shown(false);
+        let mut page = Page::new(number, info, std::sync::mpsc::channel().0, &self.home, self.colour);
+        page.is_review = true;
+        page.follows = false;
+        self.screens.push(Screen::Page(page.into()));
+    }
+
+    /// From a line of a review to the step it is about.
+    fn go_to(&mut self, session: &str, step: &str) {
+        let below = self.screens.len().checked_sub(2).and_then(|i| self.screens.get(i));
+        if matches!(below, Some(Screen::Page(p)) if p.info.id == session) {
+            self.close();
+        } else if let Some(s) = self.store.get(session).cloned() {
+            self.open(&s);
+        } else {
+            self.note = Some("that session isn't there any more".into());
+            return;
+        }
+        if let Some(Screen::Page(p)) = self.screens.last_mut() {
+            p.seek(Sought::Step(step.to_owned()));
+        }
+    }
+
     /// Go to the session that started this one, at the step that did.
     fn up(&mut self) {
         let Some(info) = self.open_page().map(|p| Arc::clone(&p.info)) else { return };
@@ -379,7 +471,7 @@ impl App {
             self.open(&parent);
         }
         if let Some(Screen::Page(p)) = self.screens.last_mut() {
-            p.seek(sought);
+            p.seek(Sought::Agent(sought));
         }
     }
 
@@ -394,6 +486,8 @@ impl App {
             KeyCode::Char('F') => Some((Kind::Failure, false)),
             KeyCode::Char('a') => Some((Kind::Agent, true)),
             KeyCode::Char('A') => Some((Kind::Agent, false)),
+            KeyCode::Char('\'') => Some((Kind::Marked, true)),
+            KeyCode::Char('"') => Some((Kind::Marked, false)),
             _ => None,
         };
         if let Some((kind, down)) = jump {
@@ -403,6 +497,7 @@ impl App {
                     Kind::Edit => "edit",
                     Kind::Failure => "failure",
                     Kind::Agent => "agent",
+                    Kind::Marked => "marked step",
                 };
                 self.note = Some(format!("no {what} {} here", if down { "after" } else { "before" }));
             }
@@ -427,12 +522,22 @@ impl App {
             },
             KeyCode::Char('s') => self.agents_of_picked(),
             KeyCode::Char('u') => self.up(),
+            KeyCode::Char('v') => self.review(),
+            KeyCode::Char('m') if !p.is_review => p.mark(),
+            KeyCode::Char('c') if !p.is_review => self.typing = Some((Typing::Note, p.note())),
+            KeyCode::Char(c @ '0'..='7') => {
+                if let Some(only) = Only::of(c) {
+                    p.show_only(only);
+                }
+            }
             KeyCode::Char('/') => self.typing = Some((Typing::Words, String::new())),
             KeyCode::Char('n') => found(p.next_found(true), &mut self.note),
             KeyCode::Char('N') => found(p.next_found(false), &mut self.note),
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('q' | 'h') => {
                 let over = p.back();
-                if !over {
+                if !over && p.only != Only::All {
+                    p.show_only(Only::All);
+                } else if !over {
                     self.close();
                 }
             }
@@ -442,6 +547,12 @@ impl App {
 
     /// Open what is picked: a session, an agent, or more of a step.
     fn enter(&mut self) {
+        if let Some((session, step)) = self.open_page().and_then(Page::step).and_then(|s| origin(&s.id))
+            && self.open_page().is_some_and(|p| p.is_review && !p.is_raw())
+        {
+            let (session, step) = (session.to_owned(), step.to_owned());
+            return self.go_to(&session, &step);
+        }
         let step = match self.screens.last() {
             Some(Screen::List(l)) => {
                 if let Some(s) = l.session().cloned() {
@@ -650,7 +761,14 @@ impl App {
 
     fn footer(&self) -> Text {
         if let Some((what, text)) = &self.typing {
-            let mut t = Text::of(Style::DIM, if *what == Typing::Filter { " only with: " } else { " look for: " });
+            let mut t = Text::of(
+                Style::DIM,
+                match what {
+                    Typing::Filter => " only with: ",
+                    Typing::Words => " look for: ",
+                    Typing::Note => " note: ",
+                },
+            );
             t.add(Style::ACCENT, text).add(Style::ACCENT, "_");
             return t;
         }
@@ -671,10 +789,15 @@ impl App {
                 if p.follows {
                     t.add(Style::GOOD, "   at the end");
                 }
-                if p.words.is_empty() {
+                if p.only != Only::All {
+                    t.add(Style::DIM, "   only ").add(Style::ACCENT, p.only.name()).add(Style::DIM, ", 0 shows all");
+                }
+                if p.is_review {
+                    t.add(Style::DIM, "   enter opens a diff, or goes to the step   J K next, before   q back");
+                } else if p.words.is_empty() {
                     t.add(
                         Style::DIM,
-                        "   enter opens   [ ] prompts   e edits   f failures   a agents   r raw   ? keys   q back",
+                        "   enter opens   [ ] prompts   e edits   f failures   a agents   v review   ? keys   q back",
                     );
                 } else {
                     t.add(Style::DIM, "   /").add(Style::ACCENT, &p.words);
@@ -697,7 +820,7 @@ impl App {
                 ("enter", "open the session"),
                 ("s", "the agents it started"),
                 ("a", "all sessions by themselves, agents too, or only yours"),
-                ("/", "only the ones with these words: agent, folder, title, model, branch, running, archived"),
+                ("/", "only the ones with these words: agent, folder, title, model, branch, running, archived, marked"),
                 ("esc", "clear the filter"),
                 ("q", "back, or quit"),
                 ("", ""),
@@ -711,6 +834,11 @@ impl App {
                 ("o", "more of a step, whatever it is"),
                 ("r", "the step's record as it was written"),
                 ("i", "open its picture"),
+                ("v", "review: what was asked, every file with one diff, what failed"),
+                ("m c", "mark a step, write a note on it"),
+                ("' \"", "the next marked step, the one before"),
+                ("1 2 3 4", "only what was said, commands, edits, reads"),
+                ("5 6 7 0", "only agents, failures, marked steps; everything"),
                 ("[ ]", "the prompt before, the next prompt"),
                 ("e E", "the next edit, the one before"),
                 ("f F", "the next failure, the one before"),

@@ -6,6 +6,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod combine;
 pub mod text;
 
 use std::collections::BTreeMap;
@@ -235,6 +236,8 @@ pub enum What {
         /// How many agents it has and how many are at work. A source leaves them 0: the list of sessions knows.
         agents: (usize, usize),
     },
+    /// A line over what follows. No source gives it: the reader's own pages have them.
+    Heading { text: String, more: String },
     /// The list of things to do, as it was after this step.
     Plan { items: Vec<(Status, String)>, text: Body },
     /// Any other tool.
@@ -287,6 +290,69 @@ pub struct Hunk {
     pub new: Option<usize>,
     /// ' ', '-' or '+', and the line without its end.
     pub lines: Vec<(char, String)>,
+}
+
+impl Step {
+    /// Its bodies.
+    fn bodies(&self) -> [Option<&Body>; 2] {
+        match &self.what {
+            What::Said { text, .. }
+            | What::Thought { text }
+            | What::Read { text, .. }
+            | What::Searched { text, .. }
+            | What::Web { text, .. }
+            | What::Plan { text, .. }
+            | What::Context { text, .. }
+            | What::Compacted { text }
+            | What::Note { text, .. }
+            | What::Unknown { text, .. }
+            | What::Edited { said: text, .. } => [Some(text), None],
+            What::Ran { output, errors, .. } => [Some(output), Some(errors)],
+            What::Agent { task, result, .. } => [Some(task), Some(result)],
+            What::Workflow { script, result, .. } => [Some(script), Some(result)],
+            What::Tool { input, output, .. } => [Some(input), Some(output)],
+            What::Asked { .. } | What::Heading { .. } | What::Bookkeeping { .. } => [None, None],
+        }
+    }
+
+    /// Whether some of its texts aren't all here. Trace::full has them.
+    #[must_use]
+    pub fn is_cut(&self) -> bool {
+        let files = matches!(&self.what, What::Edited { files, .. } if files.iter().any(|f| f.cut));
+        files || self.bodies().into_iter().flatten().any(|b| b.cut > 0)
+    }
+
+    /// Whether any of its texts fits.
+    pub fn any_text(&self, fits: &mut dyn FnMut(&str) -> bool) -> bool {
+        if self.bodies().into_iter().flatten().any(|b| fits(&b.head) || fits(&b.tail)) {
+            return true;
+        }
+        match &self.what {
+            What::Ran { command, about, .. } => fits(command) || fits(about),
+            What::Edited { files, .. } => files.iter().any(|f| {
+                let moved = f.moved.as_deref().is_some_and(&mut *fits);
+                moved || fits(&f.path) || f.hunks.iter().flat_map(|h| &h.lines).any(|l| fits(&l.1))
+            }),
+            What::Read { paths, .. } => paths.iter().any(|p| fits(p)),
+            What::Searched { query, place, .. } => fits(query) || fits(place),
+            What::Web { query, results, .. } => {
+                fits(query) || results.iter().any(|l| fits(&l.title) || fits(&l.url) || fits(&l.text))
+            }
+            What::Asked { questions } => questions.iter().any(|q| {
+                fits(&q.text) || q.options.iter().any(|o| fits(&o.0) || fits(&o.1)) || q.answers.iter().any(|a| fits(a))
+            }),
+            What::Agent { name, kind, model, .. } => fits(name) || fits(kind) || fits(model),
+            What::Workflow { name, run, .. } => fits(name) || fits(run),
+            What::Plan { items, .. } => items.iter().any(|i| fits(&i.1)),
+            What::Tool { server, name, .. } => fits(server) || fits(name),
+            What::Context { kind, .. }
+            | What::Note { kind, .. }
+            | What::Bookkeeping { kind }
+            | What::Unknown { kind, .. } => fits(kind),
+            What::Heading { text, more } => fits(text) || fits(more),
+            What::Said { .. } | What::Thought { .. } | What::Compacted { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

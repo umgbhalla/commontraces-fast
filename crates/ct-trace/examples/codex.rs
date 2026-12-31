@@ -88,6 +88,7 @@ fn name(what: &What) -> &'static str {
         What::Asked { .. } => "asked",
         What::Agent { .. } => "agent",
         What::Workflow { .. } => "workflow",
+        What::Heading { .. } => "heading",
         What::Plan { .. } => "plan",
         What::Tool { .. } => "tool",
         What::Context { .. } => "context",

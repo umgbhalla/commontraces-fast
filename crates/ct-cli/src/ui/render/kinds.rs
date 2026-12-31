@@ -40,11 +40,16 @@ pub fn draw(step: &Step, look: &Look) -> Vec<Line> {
         What::Asked { questions } => asked(p, step, questions),
         What::Agent { .. } => agent(p, step),
         What::Workflow { name, run, script, result, agents } => workflow(p, step, (name, run), script, result, *agents),
+        What::Heading { text, more } => {
+            let mut t = Text::of(Style::BOLD, text);
+            t.add(QUIET, "  ").add(QUIET, more);
+            p.wrapped(2, t);
+        }
         What::Plan { items, text } => plan(p, step, items, text),
         What::Tool { .. } => tool(p, step),
         What::Context { kind, text } => words(p, step, "context", kind, text),
         What::Compacted { text } => words(p, step, "compacted", "what came before was summed up", text),
-        What::Note { kind, text } => words(p, step, "note", kind, text),
+        What::Note { kind, text } => words(p, step, if kind.is_empty() { "" } else { "note" }, kind, text),
         What::Bookkeeping { kind } => words(p, step, "internal", kind, &Body::default()),
         What::Unknown { kind, text } => words(p, step, "unknown", kind, text),
     }
@@ -372,14 +377,15 @@ fn edited(p: &mut Page, step: &Step, files: &[FileChange], said: &Body) {
             p.push(Text::new());
         }
         file_head(p, step, f, i == 0);
-        if has_lines(f) || f.cut {
+        if has_lines(f) || (f.cut && f.added + f.removed > 0) {
             diff::draw(p, f, each);
         }
     }
     if shown < files.len() {
         let rest = &files[shown..];
         let (a, r) = rest.iter().fold((0, 0), |n, f| (n.0 + f.added, n.1 + f.removed));
-        p.note(WHAT, &format!("… {}  +{a} -{r}", many(rest.len(), "more file")));
+        let counts = if a + r > 0 { format!("  +{a} -{r}") } else { String::new() };
+        p.note(WHAT, &format!("… {}{counts}", many(rest.len(), "more file")));
     }
     if p.look.open {
         output::all(p, WHAT, if step.status == Status::Failed { Style::BAD } else { QUIET }, said);

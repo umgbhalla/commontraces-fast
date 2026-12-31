@@ -1,11 +1,15 @@
 //! The threads behind the screens: one that lists the sessions again and again, and one for each session that is open.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ct_trace::{Harness, Homes, Listed, Part, SessionInfo, Source, Step, Trace};
 
+use super::notes::Notes;
+use super::review::Subject;
 use crate::guard::safely;
 
 /// What reaches the screen's thread.
@@ -13,6 +17,8 @@ pub enum Msg {
     Input(crossterm::event::Event),
     /// Every session of one harness. The last is whether it was looked for on the disk, and not only remembered.
     Listed(Harness, Listed, bool),
+    /// How many marks each session has.
+    Marks(HashMap<String, usize>),
     /// Something of an open session: the number it was opened under, and what it is.
     Page(u64, Box<Answer>),
     /// Whether the terminal's background is dark.
@@ -29,6 +35,10 @@ pub enum Answer {
     Full(Box<Step>),
     /// Its records as they were written.
     Raw(String, Vec<String>),
+    /// What is marked in it.
+    Notes(Notes),
+    /// The steps that have these words where a page has no text of them.
+    Found(String, Vec<String>),
     /// One line for the person.
     Said(String),
     Failed(String),
@@ -39,6 +49,12 @@ pub enum Ask {
     Raw(Step),
     /// Open one of its pictures with the system's own program.
     Picture(Step, usize),
+    /// Look for words, in lower case, in all of these steps.
+    Find(String, Vec<Step>),
+    /// Mark a step, or write on it, or with None take the mark away.
+    Mark(String, Option<String>),
+    /// Make its review, for the page of this number.
+    Review(u64, Box<Subject>),
     /// Whether it is on the screen, and so has to be kept up to date.
     Shown(bool),
 }
@@ -98,13 +114,22 @@ fn list(harness: Harness, homes: &Homes, to: &Sender<Msg>, told: &Receiver<bool>
     }
 }
 
+/// Count the marks, on a thread of its own.
+pub fn marks(notes: &Path, to: &Sender<Msg>) {
+    let (notes, to) = (notes.to_owned(), to.clone());
+    std::thread::spawn(move || to.send(Msg::Marks(super::notes::counts(&notes))));
+}
+
 /// Open a session on a thread of its own. It ends when the sender is dropped.
-pub fn open(homes: &Homes, info: &Arc<SessionInfo>, page: u64, to: &Sender<Msg>) -> Sender<Ask> {
+pub fn open(homes: &Homes, notes: &Path, info: &Arc<SessionInfo>, page: u64, to: &Sender<Msg>) -> Sender<Ask> {
     let (ask, asked) = channel();
-    let (homes, info, to) = (homes.clone(), Arc::clone(info), to.clone());
+    let (homes, info, to, notes) = (homes.clone(), Arc::clone(info), to.clone(), notes.to_owned());
     std::thread::spawn(move || {
         let say = |a: Answer| to.send(Msg::Page(page, a.into())).is_ok();
-        let done = safely(|| read(&homes, &info, &asked, &say));
+        say(super::notes::load(&notes, &info.id).map_or_else(Answer::Said, Answer::Notes));
+        // for the page of a review
+        let give = |page: u64, part: Part| to.send(Msg::Page(page, Answer::Part(part).into())).is_ok();
+        let done = safely(|| read(&homes, &notes, &info, &asked, &say, &give));
         if let Err(why) = done.unwrap_or_else(Err) {
             say(Answer::Failed(why));
         }
@@ -112,7 +137,14 @@ pub fn open(homes: &Homes, info: &Arc<SessionInfo>, page: u64, to: &Sender<Msg>)
     ask
 }
 
-fn read(homes: &Homes, info: &SessionInfo, asked: &Receiver<Ask>, say: &dyn Fn(Answer) -> bool) -> Result<(), String> {
+fn read(
+    homes: &Homes,
+    notes: &Path,
+    info: &SessionInfo,
+    asked: &Receiver<Ask>,
+    say: &dyn Fn(Answer) -> bool,
+    give: &dyn Fn(u64, Part) -> bool,
+) -> Result<(), String> {
     let mut trace = ct_trace::open(homes, info)?;
     let mut closed = false;
     let mut early = vec![];
@@ -148,6 +180,15 @@ fn read(homes: &Homes, info: &SessionInfo, asked: &Receiver<Ask>, say: &dyn Fn(A
                 shown = now;
                 true
             }
+            Some(Ask::Mark(step, note)) => {
+                let all = super::notes::change(notes, &info.id, &step, note);
+                say(all.map_or_else(Answer::Said, Answer::Notes))
+            }
+            Some(Ask::Review(page, subject)) => {
+                let made =
+                    safely(|| super::review::make(homes, trace.as_mut(), *subject, &mut |part| give(page, part)));
+                made.map_or_else(|bug| say(Answer::Said(bug)), |_| true)
+            }
             Some(a) => {
                 let answer = safely(|| answer(homes, trace.as_mut(), a));
                 say(answer.unwrap_or_else(Answer::Said))
@@ -179,7 +220,21 @@ fn answer(homes: &Homes, trace: &mut dyn Trace, ask: Ask) -> Answer {
             Ok(path) => format!("opened {path}"),
             Err(why) => why,
         }),
-        Ask::Shown(_) => Answer::Said(String::new()),
+        Ask::Find(words, steps) => {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut found = vec![];
+            for s in steps {
+                if Instant::now() > end {
+                    break;
+                }
+                let all = trace.full(&s);
+                if all.is_ok_and(|s| s.any_text(&mut |t| ct_trace::text::has(t, &words))) {
+                    found.push(s.id);
+                }
+            }
+            Answer::Found(words, found)
+        }
+        Ask::Shown(_) | Ask::Mark(..) | Ask::Review(..) => Answer::Said(String::new()),
     }
 }
 

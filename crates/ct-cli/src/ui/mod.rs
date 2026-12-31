@@ -7,8 +7,10 @@ pub mod app;
 pub mod doctor;
 pub mod list;
 pub mod load;
+pub mod notes;
 pub mod page;
 pub mod render;
+pub mod review;
 
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -152,6 +154,8 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     ct_sys::matters(ct_sys::Matters::Now);
     let (to, from) = channel();
     let homes = homes(env);
+    let notes = env.config_dir().join("notes");
+    load::marks(&notes, &to);
     let listers = load::lister(&homes, &to);
     signals(to.clone())?;
     let gone = to.clone();
@@ -160,7 +164,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     })?;
     let colours = Colours::of(|n| env.var(n));
     input(to.clone(), colours.dark.is_none() && matches!(colours.depth, Depth::Many | Depth::All));
-    let mut app = App::new(homes, &env.home, to, term::size(), colours);
+    let mut app = App::new(homes, notes, &env.home, to, term::size(), colours);
     let mut shows_list = true;
     let mut wait = FIRST;
     while !app.ended {
