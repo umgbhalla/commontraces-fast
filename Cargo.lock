@@ -444,8 +444,10 @@ dependencies = [
 name = "ct-trace"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "memchr",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
