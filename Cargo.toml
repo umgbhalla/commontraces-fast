@@ -28,15 +28,20 @@ jiff = "0.2"
 libc = "0.2"
 memchr = "2"
 notify = "9"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 regex-automata = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix-openpty = "0.2"
 rustix = { version = "1", features = ["event", "process", "fs", "system", "termios", "thread"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 signal-hook = "0.3"
+similar = { version = "3", default-features = false }
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
 tar = "0.4"
 tempfile = "3"
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 ureq = "3"

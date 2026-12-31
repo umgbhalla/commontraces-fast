@@ -1,0 +1,12 @@
+======== 80 columns, closed
+  searched  lease\.(age|end)\(  in src                                  12 found
+
+  searched  **/*.lock                                                    nothing
+
+======== 80 columns, open
+  searched  lease\.(age|end)\(  in src                                  12 found
+    src/gate.rs:41:if lease.age() > MAX {
+    src/pass.rs:9:lease.end()
+
+  searched  **/*.lock                                                    nothing
+

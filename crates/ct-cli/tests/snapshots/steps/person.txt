@@ -1,0 +1,85 @@
+======== 80 columns, closed
+▌ you       The gate opens for a lease that has ended. Fix it, and tell me why
+▌           the tests didn't see it.
+
+▌ you       Here is the log:
+▌
+▌             01:00 the gate opened
+▌             02:00 the gate opened
+▌             03:00 the gate opened
+▌             04:00 the gate opened
+▌             05:00 the gate opened
+▌             06:00 the gate opened
+▌             07:00 the gate opened
+▌             08:00 the gate opened
+▌             09:00 the gate opened
+▌             10:00 the gate opened
+▌             11:00 the gate opened
+▌             12:00 the gate opened
+▌             13:00 the gate opened
+▌             14:00 the gate opened
+▌             15:00 the gate opened
+▌             16:00 the gate opened
+▌             17:00 the gate opened
+▌             18:00 the gate opened
+▌           … 22 more lines
+
+▌ you       Like this
+            picture  image/png  120 KB  ~/shot.png
+
+▌ message   Review
+▌           Read the diff of the gate and say what is wrong.
+
+======== 80 columns, open
+▌ you       The gate opens for a lease that has ended. Fix it, and tell me why
+▌           the tests didn't see it.
+
+▌ you       Here is the log:
+▌
+▌             01:00 the gate opened
+▌             02:00 the gate opened
+▌             03:00 the gate opened
+▌             04:00 the gate opened
+▌             05:00 the gate opened
+▌             06:00 the gate opened
+▌             07:00 the gate opened
+▌             08:00 the gate opened
+▌             09:00 the gate opened
+▌             10:00 the gate opened
+▌             11:00 the gate opened
+▌             12:00 the gate opened
+▌             13:00 the gate opened
+▌             14:00 the gate opened
+▌             15:00 the gate opened
+▌             16:00 the gate opened
+▌             17:00 the gate opened
+▌             18:00 the gate opened
+▌             19:00 the gate opened
+▌             20:00 the gate opened
+▌             21:00 the gate opened
+▌             22:00 the gate opened
+▌             23:00 the gate opened
+▌             24:00 the gate opened
+▌             25:00 the gate opened
+▌             26:00 the gate opened
+▌             27:00 the gate opened
+▌             28:00 the gate opened
+▌             29:00 the gate opened
+▌             30:00 the gate opened
+▌             31:00 the gate opened
+▌             32:00 the gate opened
+▌             33:00 the gate opened
+▌             34:00 the gate opened
+▌             35:00 the gate opened
+▌             36:00 the gate opened
+▌             37:00 the gate opened
+▌             38:00 the gate opened
+▌             39:00 the gate opened
+▌             40:00 the gate opened
+
+▌ you       Like this
+            picture  image/png  120 KB  ~/shot.png
+
+▌ message   Review
+▌           Read the diff of the gate and say what is wrong.
+

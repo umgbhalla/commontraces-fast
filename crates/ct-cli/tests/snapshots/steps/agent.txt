@@ -1,0 +1,106 @@
+======== 80 columns, closed
+  agent     check the lease code (reviewer)  Read src/ga…   opus   done   2m 04s
+
+✗ agent     Explore  Find where passes are made             haiku   failed   12s
+            API error: overloaded
+
+  agent     messaged Kepler  Leave the clock alone.
+
+  agent     waited for 3 agents                                           1m 04s
+
+▸ agent     write the docs (general-purpose)  Write…   sonnet   running   1m 30s
+
+======== 80 columns, open
+  agent     check the lease code (reviewer)                 opus   done   2m 04s
+    task    Read src/gate.rs and look for clock mistakes.
+
+            • the end
+            • the renewal
+
+    result  Found
+            One: line 41 asks for the age.
+
+✗ agent     Explore                                         haiku   failed   12s
+    task    Find where passes are made
+
+    result  API error: overloaded
+
+  agent     messaged Kepler
+    task    Leave the clock alone.
+
+  agent     waited for 3 agents                                           1m 04s
+
+▸ agent     write the docs (general-purpose)           sonnet   running   1m 30s
+    task    Write down how leases end, for people who have never seen the gate
+
+======== 60 columns, closed
+  agent     check the lease code (reviewer)…   done   2m 04s
+
+✗ agent     Explore  Find where passes are m…   failed   12s
+            API error: overloaded
+
+  agent     messaged Kepler  Leave the clock alone.
+
+  agent     waited for 3 agents                       1m 04s
+
+▸ agent     write the docs (general-purp…   running   1m 30s
+
+======== 60 columns, open
+  agent     check the lease code (reviewer)    done   2m 04s
+    task    Read src/gate.rs and look for clock mistakes.
+
+            • the end
+            • the renewal
+
+    result  Found
+            One: line 41 asks for the age.
+
+✗ agent     Explore                     haiku   failed   12s
+    task    Find where passes are made
+
+    result  API error: overloaded
+
+  agent     messaged Kepler
+    task    Leave the clock alone.
+
+  agent     waited for 3 agents                       1m 04s
+
+▸ agent     write the docs (general-purp…   running   1m 30s
+    task    Write down how leases end, for people who have
+            never seen the gate
+
+======== 120 columns, closed
+  agent     check the lease code (reviewer)  Read src/gate.rs and look for clock mistakes. - the…   opus   done   2m 04s
+
+✗ agent     Explore  Find where passes are made                                                     haiku   failed   12s
+            API error: overloaded
+
+  agent     messaged Kepler  Leave the clock alone.
+
+  agent     waited for 3 agents                                                                                   1m 04s
+
+▸ agent     write the docs (general-purpose)  Write down how leases end, for people who hav…   sonnet   running   1m 30s
+
+======== 120 columns, open
+  agent     check the lease code (reviewer)                                                         opus   done   2m 04s
+    task    Read src/gate.rs and look for clock mistakes.
+
+            • the end
+            • the renewal
+
+    result  Found
+            One: line 41 asks for the age.
+
+✗ agent     Explore                                                                                 haiku   failed   12s
+    task    Find where passes are made
+
+    result  API error: overloaded
+
+  agent     messaged Kepler
+    task    Leave the clock alone.
+
+  agent     waited for 3 agents                                                                                   1m 04s
+
+▸ agent     write the docs (general-purpose)                                                   sonnet   running   1m 30s
+    task    Write down how leases end, for people who have never seen the gate
+

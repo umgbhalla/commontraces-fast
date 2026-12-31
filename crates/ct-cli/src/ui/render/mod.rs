@@ -1,6 +1,21 @@
 //! A step as lines for the screen.
+//!
+//! The first line says what happened: a mark at the left edge when something is out of the ordinary, a verb, what it
+//! was done to, and at the right edge what it came to. Closed, there is only what is needed to follow the session.
 
-use ct_trace::Step;
+pub mod code;
+mod diff;
+mod json;
+mod kinds;
+mod markdown;
+mod numbers;
+mod output;
+mod page;
+
+use ct_trace::{Status, Step, Turn, What, Who};
+
+pub use code::turn as colours_turn;
+pub use numbers::{commas, many, money, size, tokens, took};
 
 use crate::viewer::text::{Style, Text};
 
@@ -22,6 +37,14 @@ pub struct Look<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pub text: Text,
+    /// It has code that has no colours yet. The step is worth drawing again when colours_turn() is another number.
+    pub waits: bool,
+}
+
+impl From<Text> for Line {
+    fn from(text: Text) -> Line {
+        Line { text, waits: false }
+    }
 }
 
 /// How long something took: 8.2s, 2m 04s, 1h 12m.
@@ -54,5 +77,39 @@ pub fn count(n: u64) -> String {
 /// Never empty.
 #[must_use]
 pub fn step(step: &Step, look: &Look) -> Vec<Line> {
-    vec![Line { text: Text::of(Style::PLAIN, &format!("{:?}", step.what)).cut(look.width) }]
+    kinds::draw(step, look)
+}
+
+/// Whether a blank line between two steps makes them easier to read: around what was said, and around whatever
+/// has more than its first line. has_more is about the lines that were drawn for each.
+#[must_use]
+pub fn apart(above: &Step, has_more: bool, below: &Step, below_has_more: bool) -> bool {
+    let said = |s: &Step| matches!(s.what, What::Said { .. });
+    said(above) || said(below) || has_more || below_has_more
+}
+
+/// Whether the person said it: what one looks for first in a session.
+#[must_use]
+pub fn is_prompt(step: &Step) -> bool {
+    matches!(step.what, What::Said { who: Who::Person, .. })
+}
+
+/// A turn on one line, for an outline: its number, what was asked, how it stands and how long it took.
+#[must_use]
+pub fn turn_line(turn: &Turn, number: usize, look: &Look) -> Line {
+    let (mark, style) = match turn.status {
+        Status::Failed => ("✗ ", Style::BAD),
+        Status::Interrupted => ("⊘ ", Style::BAD),
+        Status::Running => ("▸ ", Style::GOOD),
+        _ => ("", Style::DIM),
+    };
+    let since = turn.started.filter(|_| turn.status == Status::Running).map(|t| look.now - t);
+    let time = turn.took.or(since).filter(|s| *s >= 1.0).map(took).unwrap_or_default();
+    let mut end = Text::of(style, mark);
+    end.add(Style::DIM, &time);
+    let mut t = Text::of(Style::DIM, &format!("{number:>3} "));
+    let room = look.width.saturating_sub(4 + end.width() + 1);
+    let asked = if turn.asked.is_empty() { (Style::DIM, "(nobody asked)") } else { (Style::PLAIN, &*turn.asked) };
+    t.add_cell(asked.0, asked.1, room).add(Style::PLAIN, " ").append(&end);
+    t.cut(look.width).into()
 }

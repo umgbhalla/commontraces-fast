@@ -1,0 +1,736 @@
+======== 80 columns, closed
+✗ ran       cargo test -p gate  # Run the tests of the gate      exit 101   8.2s
+            … 62 lines
+            test late ... FAILED
+            failures:
+            ---- late stdout ----
+            thread 'late' panicked at src/gate.rs:131:9:
+            assertion failed: gate().open(later()).is_err()
+            note: run with RUST_BACKTRACE=1 to see where
+            failures:
+                late
+            test result: FAILED. 13 passed; 1 failed; 0 ignored; finished in 6.…
+
+  ran       cargo test -p gate late                                         3.4s
+            running 1 test
+            test late ... ok
+            test result: ok. 1 passed
+
+  ran       git status --short
+
+  ran       for f in src/*.rs; do  +4 lines  # Count the lines
+            … 25 lines
+                806 src/part26.rs
+                837 src/part27.rs
+                868 src/part28.rs
+                899 src/part29.rs
+                930 src/part30.rs
+
+✗ ran       npm run build                                        exit 2   1m 15s
+            100%
+            npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                                              exit 1
+
+  ran       seq 1 200000
+            … 199,995 lines
+            199996
+            199997
+            199998
+            199999
+            200000
+
+▸ ran       cargo watch -x test  # Run the tests on every ch…   running   1m 30s
+
+⊘ ran       cargo bench                                     interrupted   2m 04s
+            warming up
+
+======== 80 columns, open
+✗ ran       cargo test -p gate                                   exit 101   8.2s
+            Run the tests of the gate
+       Compiling part-1 v0.1.1
+       Compiling part-2 v0.1.2
+       Compiling part-3 v0.1.3
+       Compiling part-4 v0.1.4
+       Compiling part-5 v0.1.5
+       Compiling part-6 v0.1.6
+       Compiling part-7 v0.1.7
+       Compiling part-8 v0.1.8
+       Compiling part-9 v0.1.9
+       Compiling part-10 v0.1.10
+       Compiling part-11 v0.1.11
+       Compiling part-12 v0.1.12
+       Compiling part-13 v0.1.13
+       Compiling part-14 v0.1.14
+       Compiling part-15 v0.1.15
+       Compiling part-16 v0.1.16
+       Compiling part-17 v0.1.17
+       Compiling part-18 v0.1.18
+       Compiling part-19 v0.1.19
+       Compiling part-20 v0.1.20
+       Compiling part-21 v0.1.21
+       Compiling part-22 v0.1.22
+       Compiling part-23 v0.1.23
+       Compiling part-24 v0.1.24
+       Compiling part-25 v0.1.25
+       Compiling part-26 v0.1.26
+       Compiling part-27 v0.1.27
+       Compiling part-28 v0.1.28
+       Compiling part-29 v0.1.29
+       Compiling part-30 v0.1.30
+       Compiling part-31 v0.1.31
+       Compiling part-32 v0.1.32
+       Compiling part-33 v0.1.33
+       Compiling part-34 v0.1.34
+       Compiling part-35 v0.1.35
+       Compiling part-36 v0.1.36
+       Compiling part-37 v0.1.37
+       Compiling part-38 v0.1.38
+       Compiling part-39 v0.1.39
+       Compiling part-40 v0.1.40
+       Compiling part-41 v0.1.41
+       Compiling part-42 v0.1.42
+       Compiling part-43 v0.1.43
+       Compiling part-44 v0.1.44
+       Compiling part-45 v0.1.45
+       Compiling part-46 v0.1.46
+       Compiling part-47 v0.1.47
+       Compiling part-48 v0.1.48
+       Compiling part-49 v0.1.49
+       Compiling part-50 v0.1.50
+       Compiling part-51 v0.1.51
+       Compiling part-52 v0.1.52
+       Compiling part-53 v0.1.53
+       Compiling part-54 v0.1.54
+       Compiling part-55 v0.1.55
+       Compiling part-56 v0.1.56
+       Compiling part-57 v0.1.57
+       Compiling part-58 v0.1.58
+       Compiling part-59 v0.1.59
+       Compiling part-60 v0.1.60
+    running 14 tests
+    test open ... ok
+    test late ... FAILED
+
+    failures:
+
+    ---- late stdout ----
+    thread 'late' panicked at src/gate.rs:131:9:
+    assertion failed: gate().open(later()).is_err()
+    note: run with RUST_BACKTRACE=1 to see where
+
+    failures:
+        late
+
+    test result: FAILED. 13 passed; 1 failed; 0 ignored; finished in 6.02s
+
+  ran       cargo test -p gate late                                         3.4s
+    running 1 test
+    test late ... ok
+
+    test result: ok. 1 passed
+
+  ran       git status --short
+    $ cd /home/mia/gate && git status --short
+            (no output)
+
+  ran       for f in src/*.rs; do  +4 lines
+            Count the lines
+    $ for f in src/*.rs; do
+        # one at a time
+        wc -l "$f" | tee -a /tmp/count
+      done
+      echo done
+
+         31 src/part1.rs
+         62 src/part2.rs
+         93 src/part3.rs
+        124 src/part4.rs
+        155 src/part5.rs
+        186 src/part6.rs
+        217 src/part7.rs
+        248 src/part8.rs
+        279 src/part9.rs
+        310 src/part10.rs
+        341 src/part11.rs
+        372 src/part12.rs
+        403 src/part13.rs
+        434 src/part14.rs
+        465 src/part15.rs
+        496 src/part16.rs
+        527 src/part17.rs
+        558 src/part18.rs
+        589 src/part19.rs
+        620 src/part20.rs
+        651 src/part21.rs
+        682 src/part22.rs
+        713 src/part23.rs
+        744 src/part24.rs
+        775 src/part25.rs
+        806 src/part26.rs
+        837 src/part27.rs
+        868 src/part28.rs
+        899 src/part29.rs
+        930 src/part30.rs
+
+✗ ran       npm run build                                        exit 2   1m 15s
+    100%
+    stderr  npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                                              exit 1
+            (no output)
+
+  ran       seq 1 200000
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+    11
+    12
+    13
+    14
+    15
+    16
+    17
+    18
+    19
+    20
+    21
+    22
+    23
+    24
+    25
+    26
+    27
+    28
+    29
+    30
+    31
+    32
+    33
+    34
+    35
+    36
+    … 199,950 lines left out here, 1.3 MB
+    199987
+    199988
+    199989
+    199990
+    199991
+    199992
+    199993
+    199994
+    199995
+    199996
+    199997
+    199998
+    199999
+    200000
+
+▸ ran       cargo watch -x test             in the background   running   1m 30s
+            Run the tests on every change
+            (no output)
+
+⊘ ran       cargo bench                                     interrupted   2m 04s
+            in bench
+    warming up
+
+======== 60 columns, closed
+✗ ran       cargo test -p gate  # Run the…   exit 101   8.2s
+            … 62 lines
+            test late ... FAILED
+            failures:
+            ---- late stdout ----
+            thread 'late' panicked at src/gate.rs:131:9:
+            assertion failed: gate().open(later()).is_err()
+            note: run with RUST_BACKTRACE=1 to see where
+            failures:
+                late
+            test result: FAILED. 13 passed; 1 failed; 0 ign…
+
+  ran       cargo test -p gate late                     3.4s
+            running 1 test
+            test late ... ok
+            test result: ok. 1 passed
+
+  ran       git status --short
+
+  ran       for f in src/*.rs; …  +4 lines  # Count the lin…
+            … 25 lines
+                806 src/part26.rs
+                837 src/part27.rs
+                868 src/part28.rs
+                899 src/part29.rs
+                930 src/part30.rs
+
+✗ ran       npm run build                    exit 2   1m 15s
+            100%
+            npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                          exit 1
+
+  ran       seq 1 200000
+            … 199,995 lines
+            199996
+            199997
+            199998
+            199999
+            200000
+
+▸ ran       cargo watch -x test  # Run t…   running   1m 30s
+
+⊘ ran       cargo bench                 interrupted   2m 04s
+            warming up
+
+======== 60 columns, open
+✗ ran       cargo test -p gate               exit 101   8.2s
+            Run the tests of the gate
+       Compiling part-1 v0.1.1
+       Compiling part-2 v0.1.2
+       Compiling part-3 v0.1.3
+       Compiling part-4 v0.1.4
+       Compiling part-5 v0.1.5
+       Compiling part-6 v0.1.6
+       Compiling part-7 v0.1.7
+       Compiling part-8 v0.1.8
+       Compiling part-9 v0.1.9
+       Compiling part-10 v0.1.10
+       Compiling part-11 v0.1.11
+       Compiling part-12 v0.1.12
+       Compiling part-13 v0.1.13
+       Compiling part-14 v0.1.14
+       Compiling part-15 v0.1.15
+       Compiling part-16 v0.1.16
+       Compiling part-17 v0.1.17
+       Compiling part-18 v0.1.18
+       Compiling part-19 v0.1.19
+       Compiling part-20 v0.1.20
+       Compiling part-21 v0.1.21
+       Compiling part-22 v0.1.22
+       Compiling part-23 v0.1.23
+       Compiling part-24 v0.1.24
+       Compiling part-25 v0.1.25
+       Compiling part-26 v0.1.26
+       Compiling part-27 v0.1.27
+       Compiling part-28 v0.1.28
+       Compiling part-29 v0.1.29
+       Compiling part-30 v0.1.30
+       Compiling part-31 v0.1.31
+       Compiling part-32 v0.1.32
+       Compiling part-33 v0.1.33
+       Compiling part-34 v0.1.34
+       Compiling part-35 v0.1.35
+       Compiling part-36 v0.1.36
+       Compiling part-37 v0.1.37
+       Compiling part-38 v0.1.38
+       Compiling part-39 v0.1.39
+       Compiling part-40 v0.1.40
+       Compiling part-41 v0.1.41
+       Compiling part-42 v0.1.42
+       Compiling part-43 v0.1.43
+       Compiling part-44 v0.1.44
+       Compiling part-45 v0.1.45
+       Compiling part-46 v0.1.46
+       Compiling part-47 v0.1.47
+       Compiling part-48 v0.1.48
+       Compiling part-49 v0.1.49
+       Compiling part-50 v0.1.50
+       Compiling part-51 v0.1.51
+       Compiling part-52 v0.1.52
+       Compiling part-53 v0.1.53
+       Compiling part-54 v0.1.54
+       Compiling part-55 v0.1.55
+       Compiling part-56 v0.1.56
+       Compiling part-57 v0.1.57
+       Compiling part-58 v0.1.58
+       Compiling part-59 v0.1.59
+       Compiling part-60 v0.1.60
+    running 14 tests
+    test open ... ok
+    test late ... FAILED
+
+    failures:
+
+    ---- late stdout ----
+    thread 'late' panicked at src/gate.rs:131:9:
+    assertion failed: gate().open(later()).is_err()
+    note: run with RUST_BACKTRACE=1 to see where
+
+    failures:
+        late
+
+    test result: FAILED. 13 passed; 1 failed; 0 ignored;
+    finished in 6.02s
+
+  ran       cargo test -p gate late                     3.4s
+    running 1 test
+    test late ... ok
+
+    test result: ok. 1 passed
+
+  ran       git status --short
+    $ cd /home/mia/gate && git status --short
+            (no output)
+
+  ran       for f in src/*.rs; …  +4 lines
+            Count the lines
+    $ for f in src/*.rs; do
+        # one at a time
+        wc -l "$f" | tee -a /tmp/count
+      done
+      echo done
+
+         31 src/part1.rs
+         62 src/part2.rs
+         93 src/part3.rs
+        124 src/part4.rs
+        155 src/part5.rs
+        186 src/part6.rs
+        217 src/part7.rs
+        248 src/part8.rs
+        279 src/part9.rs
+        310 src/part10.rs
+        341 src/part11.rs
+        372 src/part12.rs
+        403 src/part13.rs
+        434 src/part14.rs
+        465 src/part15.rs
+        496 src/part16.rs
+        527 src/part17.rs
+        558 src/part18.rs
+        589 src/part19.rs
+        620 src/part20.rs
+        651 src/part21.rs
+        682 src/part22.rs
+        713 src/part23.rs
+        744 src/part24.rs
+        775 src/part25.rs
+        806 src/part26.rs
+        837 src/part27.rs
+        868 src/part28.rs
+        899 src/part29.rs
+        930 src/part30.rs
+
+✗ ran       npm run build                    exit 2   1m 15s
+    100%
+    stderr  npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                          exit 1
+            (no output)
+
+  ran       seq 1 200000
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+    11
+    12
+    13
+    14
+    15
+    16
+    17
+    18
+    19
+    20
+    21
+    22
+    23
+    24
+    25
+    26
+    27
+    28
+    29
+    30
+    31
+    32
+    33
+    34
+    35
+    36
+    … 199,950 lines left out here, 1.3 MB
+    199987
+    199988
+    199989
+    199990
+    199991
+    199992
+    199993
+    199994
+    199995
+    199996
+    199997
+    199998
+    199999
+    200000
+
+▸ ran       cargo watch -x test             running   1m 30s
+            Run the tests on every change
+            (no output)
+
+⊘ ran       cargo bench                 interrupted   2m 04s
+            in bench
+    warming up
+
+======== 120 columns, closed
+✗ ran       cargo test -p gate  # Run the tests of the gate                                              exit 101   8.2s
+            … 62 lines
+            test late ... FAILED
+            failures:
+            ---- late stdout ----
+            thread 'late' panicked at src/gate.rs:131:9:
+            assertion failed: gate().open(later()).is_err()
+            note: run with RUST_BACKTRACE=1 to see where
+            failures:
+                late
+            test result: FAILED. 13 passed; 1 failed; 0 ignored; finished in 6.02s
+
+  ran       cargo test -p gate late                                                                                 3.4s
+            running 1 test
+            test late ... ok
+            test result: ok. 1 passed
+
+  ran       git status --short
+
+  ran       for f in src/*.rs; do  +4 lines  # Count the lines
+            … 25 lines
+                806 src/part26.rs
+                837 src/part27.rs
+                868 src/part28.rs
+                899 src/part29.rs
+                930 src/part30.rs
+
+✗ ran       npm run build                                                                                exit 2   1m 15s
+            100%
+            npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                                                                                      exit 1
+
+  ran       seq 1 200000
+            … 199,995 lines
+            199996
+            199997
+            199998
+            199999
+            200000
+
+▸ ran       cargo watch -x test  # Run the tests on every change                    in the background   running   1m 30s
+
+⊘ ran       cargo bench                                                                             interrupted   2m 04s
+            warming up
+
+======== 120 columns, open
+✗ ran       cargo test -p gate                                                                           exit 101   8.2s
+            Run the tests of the gate
+       Compiling part-1 v0.1.1
+       Compiling part-2 v0.1.2
+       Compiling part-3 v0.1.3
+       Compiling part-4 v0.1.4
+       Compiling part-5 v0.1.5
+       Compiling part-6 v0.1.6
+       Compiling part-7 v0.1.7
+       Compiling part-8 v0.1.8
+       Compiling part-9 v0.1.9
+       Compiling part-10 v0.1.10
+       Compiling part-11 v0.1.11
+       Compiling part-12 v0.1.12
+       Compiling part-13 v0.1.13
+       Compiling part-14 v0.1.14
+       Compiling part-15 v0.1.15
+       Compiling part-16 v0.1.16
+       Compiling part-17 v0.1.17
+       Compiling part-18 v0.1.18
+       Compiling part-19 v0.1.19
+       Compiling part-20 v0.1.20
+       Compiling part-21 v0.1.21
+       Compiling part-22 v0.1.22
+       Compiling part-23 v0.1.23
+       Compiling part-24 v0.1.24
+       Compiling part-25 v0.1.25
+       Compiling part-26 v0.1.26
+       Compiling part-27 v0.1.27
+       Compiling part-28 v0.1.28
+       Compiling part-29 v0.1.29
+       Compiling part-30 v0.1.30
+       Compiling part-31 v0.1.31
+       Compiling part-32 v0.1.32
+       Compiling part-33 v0.1.33
+       Compiling part-34 v0.1.34
+       Compiling part-35 v0.1.35
+       Compiling part-36 v0.1.36
+       Compiling part-37 v0.1.37
+       Compiling part-38 v0.1.38
+       Compiling part-39 v0.1.39
+       Compiling part-40 v0.1.40
+       Compiling part-41 v0.1.41
+       Compiling part-42 v0.1.42
+       Compiling part-43 v0.1.43
+       Compiling part-44 v0.1.44
+       Compiling part-45 v0.1.45
+       Compiling part-46 v0.1.46
+       Compiling part-47 v0.1.47
+       Compiling part-48 v0.1.48
+       Compiling part-49 v0.1.49
+       Compiling part-50 v0.1.50
+       Compiling part-51 v0.1.51
+       Compiling part-52 v0.1.52
+       Compiling part-53 v0.1.53
+       Compiling part-54 v0.1.54
+       Compiling part-55 v0.1.55
+       Compiling part-56 v0.1.56
+       Compiling part-57 v0.1.57
+       Compiling part-58 v0.1.58
+       Compiling part-59 v0.1.59
+       Compiling part-60 v0.1.60
+    running 14 tests
+    test open ... ok
+    test late ... FAILED
+
+    failures:
+
+    ---- late stdout ----
+    thread 'late' panicked at src/gate.rs:131:9:
+    assertion failed: gate().open(later()).is_err()
+    note: run with RUST_BACKTRACE=1 to see where
+
+    failures:
+        late
+
+    test result: FAILED. 13 passed; 1 failed; 0 ignored; finished in 6.02s
+
+  ran       cargo test -p gate late                                                                                 3.4s
+    running 1 test
+    test late ... ok
+
+    test result: ok. 1 passed
+
+  ran       git status --short
+    $ cd /home/mia/gate && git status --short
+            (no output)
+
+  ran       for f in src/*.rs; do  +4 lines
+            Count the lines
+    $ for f in src/*.rs; do
+        # one at a time
+        wc -l "$f" | tee -a /tmp/count
+      done
+      echo done
+
+         31 src/part1.rs
+         62 src/part2.rs
+         93 src/part3.rs
+        124 src/part4.rs
+        155 src/part5.rs
+        186 src/part6.rs
+        217 src/part7.rs
+        248 src/part8.rs
+        279 src/part9.rs
+        310 src/part10.rs
+        341 src/part11.rs
+        372 src/part12.rs
+        403 src/part13.rs
+        434 src/part14.rs
+        465 src/part15.rs
+        496 src/part16.rs
+        527 src/part17.rs
+        558 src/part18.rs
+        589 src/part19.rs
+        620 src/part20.rs
+        651 src/part21.rs
+        682 src/part22.rs
+        713 src/part23.rs
+        744 src/part24.rs
+        775 src/part25.rs
+        806 src/part26.rs
+        837 src/part27.rs
+        868 src/part28.rs
+        899 src/part29.rs
+        930 src/part30.rs
+
+✗ ran       npm run build                                                                                exit 2   1m 15s
+    100%
+    stderr  npm ERR! missing script: build
+            npm ERR! see the log
+
+✗ ran       rg -n lease docs                                                                                      exit 1
+            (no output)
+
+  ran       seq 1 200000
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+    11
+    12
+    13
+    14
+    15
+    16
+    17
+    18
+    19
+    20
+    21
+    22
+    23
+    24
+    25
+    26
+    27
+    28
+    29
+    30
+    31
+    32
+    33
+    34
+    35
+    36
+    … 199,950 lines left out here, 1.3 MB
+    199987
+    199988
+    199989
+    199990
+    199991
+    199992
+    199993
+    199994
+    199995
+    199996
+    199997
+    199998
+    199999
+    200000
+
+▸ ran       cargo watch -x test                                                     in the background   running   1m 30s
+            Run the tests on every change
+            (no output)
+
+⊘ ran       cargo bench                                                                             interrupted   2m 04s
+            in bench
+    warming up
+

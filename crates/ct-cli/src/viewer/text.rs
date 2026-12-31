@@ -8,42 +8,183 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// How a piece of text looks. Flags and a colour together.
+/// How a piece of text looks: flags, a colour that means something, and what is behind it. Which bytes that is comes
+/// last, from the terminal's Colours.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Style(u8);
+pub struct Style {
+    flags: u8,
+    ink: u8,
+    back: u8,
+}
+
+/// The flags as SGR codes, in the order they are written.
+const FLAGS: [(u8, &str); 6] = [(1, ";2"), (2, ";1"), (4 | 8, ";7"), (16, ";3"), (32, ";4"), (64, ";9")];
+
+/// The terminal's own colours for each ink. They follow the person's theme. Comments are dim instead.
+const INKS: [&str; 13] = ["", ";36", ";33", ";32", ";31", ";34", ";35", ";2", ";35", ";32", ";33", ";34", ";36"];
+/// The first ink that is only for code, and how those look where there are more than 16 colours: on dark, on light.
+const FIRST_CODE: u8 = 7;
+const CODE_INKS: [[u32; 2]; 6] = [
+    [0x7F_8C_98, 0x6A_73_7D],
+    [0xC7_92_EA, 0x82_50_DF],
+    [0xA8_CC_8C, 0x0A_66_40],
+    [0xF0_A0_70, 0xB3_59_00],
+    [0x82_AA_FF, 0x05_50_AE],
+    [0x7F_DB_CA, 0x11_6A_7B],
+];
+/// What is behind the lines of a diff, and behind the words that changed: the colour, and the nearest that reads well
+/// of the 256.
+const BACKS: [[(u32, u8); 2]; 4] = [
+    [(0x12_30_1A, 22), (0xDA_FB_E1, 194)],
+    [(0x1F_5A_2E, 28), (0xAC_EE_BB, 157)],
+    [(0x3A_16_18, 52), (0xFF_EB_E9, 224)],
+    [(0x6B_23_28, 88), (0xFF_CE_CB, 217)],
+];
 
 impl Style {
-    pub const PLAIN: Style = Style(0);
-    pub const DIM: Style = Style(1);
-    pub const BOLD: Style = Style(2);
-    pub const REVERSE: Style = Style(4);
+    pub const PLAIN: Style = Style::flag(0);
+    pub const DIM: Style = Style::flag(1);
+    pub const BOLD: Style = Style::flag(2);
+    pub const REVERSE: Style = Style::flag(4);
     /// What was looked for.
-    pub const FOUND: Style = Style(8);
+    pub const FOUND: Style = Style::flag(8);
+    pub const ITALIC: Style = Style::flag(16);
+    pub const UNDER: Style = Style::flag(32);
+    pub const STRUCK: Style = Style::flag(64);
     /// The person's words, and what is picked.
-    pub const ACCENT: Style = Style(1 << 4);
+    pub const ACCENT: Style = Style::ink(1);
     /// Code and names.
-    pub const CODE: Style = Style(2 << 4);
-    pub const GOOD: Style = Style(3 << 4);
-    pub const BAD: Style = Style(4 << 4);
+    pub const CODE: Style = Style::ink(2);
+    pub const GOOD: Style = Style::ink(3);
+    pub const BAD: Style = Style::ink(4);
+    pub const BLUE: Style = Style::ink(5);
+    pub const PURPLE: Style = Style::ink(6);
+    /// The parts of a program.
+    pub const COMMENT: Style = Style::ink(7);
+    pub const KEYWORD: Style = Style::ink(8);
+    pub const STRING: Style = Style::ink(9);
+    pub const NUMBER: Style = Style::ink(10);
+    pub const FUNCTION: Style = Style::ink(11);
+    pub const TYPE: Style = Style::ink(12);
+    /// Lines of a diff, and the words in them that changed.
+    pub const ADDED: Style = Style::back(1);
+    pub const ADDED_WORD: Style = Style::back(2);
+    pub const REMOVED: Style = Style::back(3);
+    pub const REMOVED_WORD: Style = Style::back(4);
+
+    const fn flag(flags: u8) -> Style {
+        Style { flags, ink: 0, back: 0 }
+    }
+
+    const fn ink(ink: u8) -> Style {
+        Style { flags: 0, ink, back: 0 }
+    }
+
+    const fn back(back: u8) -> Style {
+        Style { flags: 0, ink: 0, back }
+    }
 
     /// Both. Where both have a colour, other's.
     #[must_use]
     pub const fn and(self, other: Style) -> Style {
-        let colour = if other.0 >> 4 == 0 { self.0 & 0xF0 } else { other.0 & 0xF0 };
-        Style((self.0 | other.0) & 0x0F | colour)
+        Style {
+            flags: self.flags | other.flags,
+            ink: if other.ink == 0 { self.ink } else { other.ink },
+            back: if other.back == 0 { self.back } else { other.back },
+        }
     }
 
-    fn write(self, colour: bool, out: &mut String) {
+    fn write(self, colours: Colours, out: &mut String) {
+        // Colours of ct's own are only used when it is known what they are on. Else a diff's lines are in the
+        // terminal's red and green, whole, and what changed is underlined.
+        let ground = colours.dark.filter(|_| colours.depth >= Depth::Many).map(|dark| usize::from(!dark));
+        let word = matches!(self.back, 2 | 4);
+        let flags = self.flags | if word && ground.is_none() { 2 | 32 } else { 0 };
         out.push_str("\x1b[0");
-        for (flag, code) in [(1, ";2"), (2, ";1"), (4 | 8, ";7")] {
-            if self.0 & flag != 0 {
+        for (flag, code) in FLAGS {
+            if flags & flag != 0 {
                 out.push_str(code);
             }
         }
-        if colour {
-            out.push_str(["", ";36", ";33", ";32", ";31"][usize::from(self.0 >> 4)]);
+        if colours.depth > Depth::None {
+            match ground {
+                Some(g) => self.write_own(g, colours.depth, out),
+                None if self.back > 0 => out.push_str(if self.back > 2 { ";31" } else { ";32" }),
+                None => out.push_str(INKS[usize::from(self.ink)]),
+            }
         }
         out.push('m');
+    }
+
+    fn write_own(self, ground: usize, depth: Depth, out: &mut String) {
+        match self.ink.checked_sub(FIRST_CODE) {
+            Some(i) => {
+                let c = CODE_INKS[usize::from(i)][ground];
+                write_colour(38, c, near(c), depth, out);
+            }
+            None => out.push_str(INKS[usize::from(self.ink)]),
+        }
+        if self.back > 0 {
+            let (c, of_256) = BACKS[usize::from(self.back) - 1][ground];
+            write_colour(48, c, of_256, depth, out);
+        }
+    }
+}
+
+fn write_colour(what: u8, c: u32, of_256: u8, depth: Depth, out: &mut String) {
+    let _ = match depth {
+        Depth::All => write!(out, ";{what};2;{};{};{}", c >> 16, c >> 8 & 0xFF, c & 0xFF),
+        _ => write!(out, ";{what};5;{of_256}"),
+    };
+}
+
+/// The nearest in the 6 by 6 by 6 cube of the 256 colours.
+fn near(c: u32) -> u8 {
+    let level = |v: u32| if v < 48 { 0 } else { (v.saturating_sub(35) / 40) as u8 };
+    16 + 36 * level(c >> 16) + 6 * level(c >> 8 & 0xFF) + level(c & 0xFF)
+}
+
+/// How many colours a terminal has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Depth {
+    None,
+    /// Its own 16, which follow the person's theme.
+    #[default]
+    Sixteen,
+    /// 256.
+    Many,
+    All,
+}
+
+/// What a terminal can show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Colours {
+    pub depth: Depth,
+    /// Whether its background is dark, when that is known. Without it only the terminal's own 16 colours are used,
+    /// because nothing else is sure to be readable.
+    pub dark: Option<bool>,
+}
+
+impl Colours {
+    /// What the environment says: NO_COLOR, COLORTERM, TERM and COLORFGBG.
+    #[must_use]
+    pub fn of<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Colours {
+        let depth = match (var("COLORTERM"), var("TERM")) {
+            _ if var("NO_COLOR").is_some() => Depth::None,
+            (Some("truecolor" | "24bit"), _) => Depth::All,
+            (_, Some(t)) if t.contains("256color") => Depth::Many,
+            _ => Depth::Sixteen,
+        };
+        // "15;0": the text's colour and the background's, by their places among the 16
+        let ground = var("COLORFGBG").and_then(|v| v.rsplit(';').next()?.parse::<u8>().ok());
+        Colours { depth, dark: ground.map(|n| !matches!(n, 7 | 9..)) }
+    }
+}
+
+/// Whether there are any colours: the terminal's own 16.
+impl From<bool> for Colours {
+    fn from(any: bool) -> Colours {
+        Colours { depth: if any { Depth::Sixteen } else { Depth::None }, dark: None }
     }
 }
 
@@ -212,6 +353,63 @@ impl Text {
         self
     }
 
+    /// Add what is in a part of another text, as it looks there.
+    fn add_part(&mut self, other: &Text, at: Range<usize>) {
+        let mut from = 0;
+        for &(end, style) in &other.runs {
+            let (a, b) = (from.max(at.start), end.min(at.end));
+            from = end;
+            if a < b {
+                self.put(style, &other.s[a..b]);
+            }
+            if end >= at.end {
+                break;
+            }
+        }
+    }
+
+    /// What comes after this many bytes.
+    #[must_use]
+    pub fn after(&self, at: usize) -> Text {
+        let mut t = Text::new();
+        t.add_part(self, at..self.s.len());
+        t
+    }
+
+    /// Add another text, as it looks.
+    pub fn append(&mut self, other: &Text) -> &mut Self {
+        self.add_part(other, 0..other.s.len());
+        self
+    }
+
+    /// Add spaces up to this many columns.
+    pub fn pad(&mut self, style: Style, to: usize) -> &mut Self {
+        let n = to.saturating_sub(self.width());
+        self.put(style, &" ".repeat(n));
+        self
+    }
+
+    /// Put a style over all of it.
+    pub fn restyle(&mut self, over: Style) {
+        for r in &mut self.runs {
+            r.1 = r.1.and(over);
+        }
+    }
+
+    /// Its rows at a width, each a text of its own. An empty one is one empty row.
+    #[must_use]
+    pub fn split(self, width: usize) -> Vec<Text> {
+        if self.s.is_ascii() && self.s.len() <= width {
+            return vec![self];
+        }
+        let part = |at| {
+            let mut t = Text::new();
+            t.add_part(&self, at);
+            t
+        };
+        self.rows(width).into_iter().map(part).collect()
+    }
+
     /// Mark places in it as found.
     pub fn mark(&mut self, places: &[Range<usize>]) {
         if places.is_empty() {
@@ -243,7 +441,7 @@ impl Text {
         let mut from = 0;
         self.runs.iter().any(|&(end, style)| {
             let start = std::mem::replace(&mut from, end);
-            style.0 & Style::FOUND.0 != 0 && start < at.end && end > at.start
+            style.flags & Style::FOUND.flags != 0 && start < at.end && end > at.start
         })
     }
 
@@ -260,22 +458,23 @@ impl Text {
 
     /// The bytes that show it on one row. column is where the row starts on the screen, from 0.
     #[must_use]
-    pub fn line(&self, column: usize, colour: bool) -> Arc<str> {
-        self.encode(0..self.s.len(), column, None, colour).into()
+    pub fn line(&self, column: usize, colours: impl Into<Colours>) -> Arc<str> {
+        self.encode(0..self.s.len(), column, None, colours.into()).into()
     }
 
     /// The bytes for each row of it at a width, and whether something in the row is marked. An empty line is one
     /// empty row.
     #[must_use]
-    pub fn wrapped(&self, width: usize, column: usize, colour: bool) -> Vec<(Arc<str>, bool)> {
+    pub fn wrapped(&self, width: usize, column: usize, colours: impl Into<Colours>) -> Vec<(Arc<str>, bool)> {
+        let colours = colours.into();
         self.rows(width)
             .into_iter()
-            .map(|r| (self.encode(r.clone(), column, Some(column + width), colour).into(), self.has_mark(&r)))
+            .map(|r| (self.encode(r.clone(), column, Some(column + width), colours).into(), self.has_mark(&r)))
             .collect()
     }
 
     /// right is where the place for it ends, when nothing else is drawn before that.
-    fn encode(&self, at: Range<usize>, column: usize, right: Option<usize>, colour: bool) -> String {
+    fn encode(&self, at: Range<usize>, column: usize, right: Option<usize>, colours: Colours) -> String {
         let mut out = String::with_capacity(at.len() + 16);
         let (mut from, mut col, mut styled) = (0, column, false);
         for &(end, style) in &self.runs {
@@ -285,7 +484,7 @@ impl Text {
                 continue;
             }
             if style != Style::PLAIN || styled {
-                style.write(colour, &mut out);
+                style.write(colours, &mut out);
                 styled = style != Style::PLAIN;
             }
             let said = &self.s[a..b];
@@ -439,6 +638,31 @@ mod tests {
         assert_eq!(&*t.line(0, false), "a\x1b[0;1mb\x1b[0mc");
         // an emoji's width isn't trusted: the column after it is said
         assert_eq!(&*Text::of(Style::PLAIN, "🎉x").line(10, true), "🎉\x1b[13Gx");
+    }
+
+    #[test]
+    fn code_and_diffs_by_what_the_terminal_can_show() {
+        let shown = |style: Style, vars: &[(&str, &'static str)]| {
+            let c = Colours::of(|name| vars.iter().find(|v| v.0 == name).map(|v| v.1));
+            Text::of(style, "x").line(0, c).to_string()
+        };
+        let word = Style::KEYWORD.and(Style::ADDED_WORD);
+        assert_eq!(shown(word, &[("NO_COLOR", "1"), ("COLORTERM", "truecolor")]), "\x1b[0;1;4mx\x1b[0m");
+        // nobody says whether it is dark: the terminal's own green
+        assert_eq!(shown(word, &[("COLORTERM", "truecolor")]), "\x1b[0;1;4;32mx\x1b[0m");
+        let dark = ("COLORFGBG", "15;0");
+        assert_eq!(shown(word, &[("TERM", "xterm-256color"), dark]), "\x1b[0;38;5;176;48;5;28mx\x1b[0m");
+        let all = shown(word, &[("COLORTERM", "truecolor"), ("COLORFGBG", "0;15")]);
+        assert_eq!(all, "\x1b[0;38;2;130;80;223;48;2;172;238;187mx\x1b[0m");
+        assert_eq!(shown(Style::BAD, &[("COLORTERM", "truecolor"), dark]), "\x1b[0;31mx\x1b[0m");
+    }
+
+    #[test]
+    fn rows_keep_their_styles() {
+        let mut t = Text::of(Style::BOLD, "ab ");
+        t.append(&Text::of(Style::GOOD, "cd 中文")).pad(Style::DIM, 12);
+        let rows: Vec<String> = t.split(6).iter().map(|r| r.line(0, true).to_string()).collect();
+        assert_eq!(rows, ["\x1b[0;1mab \x1b[0;32mcd \x1b[0m", "\x1b[0;32m中文\x1b[0;2m  \x1b[0m"]);
     }
 
     /// The fast way for ASCII gives what the way by clusters gives.
