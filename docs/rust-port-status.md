@@ -12,17 +12,19 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 | Row parsers for the reader, one per agent | crates/ct-core/src/view.rs, scan.rs | conformance/tests/view.rs: against the converters |
 | Cleaning a session: conversion, the rules, gitleaks and fetching it, the privacy model and installing it | crates/ct-cli: prep, gitleaks, model, model_worker.py | conformance/tests/machine.rs, on every made-up file and database, with gitleaks off; the gitleaks pass has its own test above. The model: crates/ct-cli/tests/commands.rs, against the Python with the real one where CT_MODEL_HOME names a home folder with it, and with a stand-in for every way it can fail |
 | `ct list` with --live, `check`, `prep`, `redact`, `folders`, `include`, `exclude`, `model`, `gitleaks`, `log`, `logout` | crates/ct-cli: args, commands, listing, prepare, out | crates/ct-cli/tests/commands.rs: both programs run in one made-up home folder, and their output, exit codes, cleaned files, review files and pictures are compared. What the Python keeps, its hooks and the sessions are byte for byte the same after every command |
+| `login`, `whoami`, `upload`, `publish`, `delete`, `remind`, `auto`, `update`, `mcp` | crates/ct-cli: site, upload, remind, auto, mcp, mcp_tools.json | crates/ct-cli/tests/site.rs: both programs against the real server from server/ on 127.0.0.1, each with a site of its own (conformance/local_site.py), and at a pty with typed answers (conformance/keys.py). What they say is compared, and what both sites hold afterwards |
+| Large sessions in `ct list`: a file over 64 MB is read row by row, with only the ends of its long texts kept | crates/ct-core/src/slim.rs | conformance/tests/slim.rs: the same counts, sizes and first message as from the whole session |
 | The viewer, all five stages of docs/ct-viewer.md: `ct` lists every session, reads and searches any or all of them, and shows one cleaned. `ct bench` times it | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; crates/ct-cli/tests/oracle.rs: after each of 220 random keys, a terminal emulator's screen against the rows that were meant, at five sizes and settings, and snapshots at three sizes; unit tests beside the code |
 
 ## Not there yet
 - Linux is only checked by the compiler, for aarch64. No test has run there.
-- `login`, `whoami`, `upload`, `publish`, `delete`, `remind`, `auto`, `update` and `mcp`. Each says it isn't in ct yet, and does nothing.
-- Choosing sessions in the viewer, reviewing them and uploading them.
+- Choosing sessions in the viewer, reviewing them and uploading them. `ct upload` without a session opens the viewer, where that can't be done yet.
 
 ## Running the tests
 - `cargo test --workspace` needs python3 for the tests that make up new sessions. `CT_NO_PYTHON=1` leaves those out; the recorded fixtures still run.
 - `CT_SEED`, `CT_CASES` and `CT_MACHINE` choose the seed and how much is made up.
 - `CT_MODEL_HOME=DIR` runs the test with the real privacy model. `HOME=DIR ct model install` makes such a folder, about 230 MB.
+- `CT_SITE_PYTHON` names a Python that has server/requirements.txt, for the tests against the server. Without it python3 is tried. Where that hasn't got them, those tests are left out, and say so.
 - conformance/tests/gitleaks.rs runs where gitleaks 8.30.1 is on PATH or `CT_GITLEAKS` names it. Elsewhere it is left out, and says so.
 - Record the fixtures with Python 3.14: `uv run --no-project --python 3.14 --with pytest python conformance/record.py`, and conformance/machine.py as its first lines say. Which characters are letters changes between Python versions.
 
@@ -54,7 +56,13 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 - A login is copied from the Python once, on the first run. After `ct logout` it isn't copied again.
 - The include and exclude folders of both configs count. A folder that either one excludes is excluded. If either file is there and can't be read, nothing is uploaded.
 - `ct check` of a session that can't be read is an error. The Python says that nothing is replaced in it. When gitleaks can't run, check says so.
-- `ct list` doesn't clean a session in a file over 256 MB, and marks it too big. That would take some eight times its size in memory.
+- `ct list` can't count the messages of a file over 64 MB that is one JSON document, and marks it too big. Such a file with a row on each line is counted.
+- Nothing is uploaded when gitleaks couldn't read it, when either config is there and can't be read, or when the title or the notes have a secret in them. The Python looks at the text alone.
+- An automatic draft isn't saved when the privacy model is installed and stops with an error.
+- ct tells the site it is `ct/0.1.0`, which counts it apart from the Python cli.
+- ct never updates itself. `ct update` says how to.
+- The hooks run `ct hook`, and have a name of their own where a file has names, so either program's `remind off` leaves the other's hook. `ct log`, the reminder and automatic drafts each keep their own notes, apart from the Python's.
+- `ct publish` and `ct delete` refuse what can't be an id before anything is asked of the site. A trace's own id always has a letter in it, because digits alone can pass for a card number.
 - `ct list` says on stderr which databases it couldn't read. Control characters in what a session says are shown as �.
 - `ct list --live` prints the list, then a line for each session that is new or changes, at most every 5 s for each. With --json every line is one object.
 - `ct log` shows what ct uploaded, not what the Python did.
@@ -133,6 +141,9 @@ After stage 5, all real sessions: searching all of it took 4.6 s the first time,
 | `prep` of 1 MB with the rules and gitleaks | 0.28 s | 0.68 s |
 | `prep` of 10 MB with the rules and gitleaks. gitleaks itself takes most of ct's | 2.2 s | 5.5 s |
 | `prep` of 1 MB with the privacy model too (once). Nearly all of it is the model | 6.1 s, 718 MB | 6.7 s, 743 MB |
+| Two sessions of 400 MB each, listed with their message counts, nothing kept (once) | 3.3 s, 0.7 GB | 4.8 s, 5.1 GB |
+| What an agent's session start waits for with the reminder on, 15 runs, median | 4 ms | 87 ms |
+| `mcp`: start, say hello and list the tools, 15 runs, median | 4 ms | 88 ms |
 
 The cleaned text was the same in each case.
 

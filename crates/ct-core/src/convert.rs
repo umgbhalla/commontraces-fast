@@ -277,7 +277,7 @@ pub fn text_of(content: &Value, mut att: Att) -> String {
 
 /// Blocks harnesses inject into user turns: instructions files, memory, environment details. They are long,
 /// mostly about the uploader's machine, and not part of the task.
-const BOILERPLATE: [&str; 6] = [
+pub(crate) const BOILERPLATE: [&str; 6] = [
     "system-reminder",
     "environment_context",
     "environment_details",
@@ -1101,13 +1101,15 @@ pub fn detect_and_convert(raw: &str, images: bool) -> Result<Session> {
     Ok(s)
 }
 
-/// detect_and_convert without the last step, which numbers the pictures.
-pub fn detect(raw: &str) -> Result<Session> {
-    let session = |harness: &str, (msgs, model): Read| Session { harness: harness.into(), model, msgs };
-    // a session that's still running can end mid-line
-    if let Some(rows) = lines(raw, true)?.filter(|r| !r.is_empty() && r.iter().all(|v| v.as_dict().is_some())) {
+fn session(harness: &str, (msgs, model): Read) -> Session {
+    Session { harness: harness.into(), model, msgs }
+}
+
+/// A session whose file has a JSON object on each line. None when these aren't the rows of one.
+pub fn detect_rows(rows: &[Value]) -> Result<Option<Session>> {
+    if !rows.is_empty() && rows.iter().all(|v| v.as_dict().is_some()) {
         let mut types = HashSet::new();
-        for r in &rows {
+        for r in rows {
             if let Some(t) = hashable(r.at("type"))?.as_str() {
                 types.insert(t);
             }
@@ -1115,36 +1117,47 @@ pub fn detect(raw: &str) -> Result<Session> {
         let any_type = |names: &[&str]| names.iter().any(|n| types.contains(n));
         let any = |test: &dyn Fn(&Value) -> bool| rows.iter().any(test);
         if any_type(&["session_meta", "response_item", "turn_context"]) {
-            return Ok(session("codex", from_codex(&rows)?));
+            return Ok(Some(session("codex", from_codex(rows)?)));
         }
         if any_type(&["user.message", "assistant.message", "session.start"]) {
-            return Ok(session("copilot-cli", from_copilot(&rows)?));
+            return Ok(Some(session("copilot-cli", from_copilot(rows)?)));
         }
         if any(&|r| has(r.at("message"), "parts")) {
-            return Ok(session("qwen-code", from_qwen(&rows)?));
+            return Ok(Some(session("qwen-code", from_qwen(rows)?)));
         }
         if any_type(&["gemini"]) || has(&rows[0], "projectHash") {
-            return Ok(session("gemini-cli", from_gemini(&gemini_jsonl(&rows)?)?));
+            return Ok(Some(session("gemini-cli", from_gemini(&gemini_jsonl(rows)?)?)));
         }
         let said = |r: &Value| {
             r.at("message").as_dict().is_some() && matches!(r.at("type").as_str(), Some("user" | "assistant"))
         };
         if any(&said) && any(&|r| has(r, "sessionId") || has(r, "uuid")) {
-            return Ok(session("claude-code", from_claude_code(&rows)?));
+            return Ok(Some(session("claude-code", from_claude_code(rows)?)));
         }
         if any_type(&["message"]) && any_type(&["session"]) {
-            let (msgs, model, harness) = from_pi_or_sts(&rows)?;
+            let (msgs, model, harness) = from_pi_or_sts(rows)?;
             let harness = if harness.truthy() { harness } else { "pi".into() };
-            return Ok(Session { harness, model, msgs });
+            return Ok(Some(Session { harness, model, msgs }));
         }
         if rows.iter().all(|r| has(r, "role")) {
-            return Ok(session("openai-messages", from_openai_messages(&rows)?));
+            return Ok(Some(session("openai-messages", from_openai_messages(rows)?)));
         }
         if any(&|r| r.at("type").is("message") && r.at("payload").as_dict().is_some())
             || any_type(&["function_call", "reasoning"])
         {
-            return Ok(session("codex", from_codex(&rows)?));
+            return Ok(Some(session("codex", from_codex(rows)?)));
         }
+    }
+    Ok(None)
+}
+
+/// detect_and_convert without the last step, which numbers the pictures.
+pub fn detect(raw: &str) -> Result<Session> {
+    // a session that's still running can end mid-line
+    if let Some(rows) = lines(raw, true)?
+        && let Some(s) = detect_rows(&rows)?
+    {
+        return Ok(s);
     }
     let obj = match json::loads(raw) {
         Err(JsonError::Decode) => return Err(ConvertError::Unrecognised("not JSON or JSONL")),

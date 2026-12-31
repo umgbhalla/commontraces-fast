@@ -97,6 +97,11 @@ fn fate(a: &Value, images: bool, kept: usize) -> Fate {
 /// WebP, it's within MAX_IMAGE, it's among the first MAX_IMAGES, and the whole trace stays within
 /// MAX_UPLOAD. Reading a trace that was already through here changes nothing.
 pub fn finish(msgs: &mut [Msg], images: bool) -> Result<()> {
+    finish_beside(msgs, images, 0)
+}
+
+/// The same for messages that something was cut out of: more is how long that was.
+pub(crate) fn finish_beside(msgs: &mut [Msg], images: bool, more: i64) -> Result<()> {
     let mut slots = Vec::new();
     let mut kept = 0;
     for a in msgs.iter().flat_map(pictures) {
@@ -108,7 +113,7 @@ pub fn finish(msgs: &mut [Msg], images: bool) -> Result<()> {
         return Ok(());
     }
     // The whole trace has a size too. The last pictures go first.
-    let mut room = MAX_UPLOAD as i64 - 200 * msgs.len() as i64;
+    let mut room = MAX_UPLOAD as i64 - more - 200 * msgs.len() as i64;
     for m in msgs.iter() {
         check_utf8(content(m))?;
         let calls = field(m, "toolCalls");

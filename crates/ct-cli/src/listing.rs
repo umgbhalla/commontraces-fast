@@ -1,6 +1,7 @@
 //! ct list: the sessions on this machine as rows, newest first, and what is remembered about each between runs.
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ct_core::json::{Map, Style, Value, dumps, loads};
 use ct_core::redact::Redactor;
+use ct_core::slim::Slim;
 use ct_core::{dict, pictures, trace, unicode};
 
 use crate::args::{ListArgs, Narrow};
@@ -23,9 +25,11 @@ use crate::viewer::{keeper, work::Msg};
 use crate::{prep, say, sqlite};
 
 /// Raised when what is kept about a session changes, so that all of them are read again.
-const KEPT: u32 = 1;
-/// A session in a file larger than this isn't cleaned to list it: that takes some eight times its size in memory.
-const LARGEST: u64 = 256 << 20;
+const KEPT: u32 = 2;
+/// A session in a file larger than this is read row by row. Whole, it takes some eight times its size in memory.
+const WHOLE: u64 = 64 << 20;
+/// Then only the ends of a text longer than this are kept.
+const ENDS: usize = 4096;
 /// Sessions over this size are read one at a time.
 const LARGE: u64 = 32 << 20;
 /// A session that changes all the time is printed again after this long, with --live.
@@ -186,9 +190,12 @@ fn stamp(name: &str) -> String {
 
 fn read(name: &str) -> Seen {
     let size = std::fs::metadata(sqlite::split_ref(name).0).map_or(0, |m| m.len());
-    if size > LARGEST && !sqlite::is_database(Path::new(sqlite::split_ref(name).0)) {
-        let first = if let Title::Text(t) = label(name, None).title { first_line(&t) } else { String::new() };
-        return Seen { first, ..Seen::default() };
+    if size > WHOLE && !sqlite::is_database(Path::new(sqlite::split_ref(name).0)) {
+        return by_rows(name).unwrap_or_else(|| {
+            // one JSON document of this size
+            let first = if let Title::Text(t) = label(name, None).title { first_line(&t) } else { String::new() };
+            Seen { first, ..Seen::default() }
+        });
     }
     match prep::open(name, true) {
         Ok(s) => Seen {
@@ -207,6 +214,28 @@ fn read(name: &str) -> Seen {
         },
         Err(why) => Seen { messages: Some(0), unreadable: Some(format!("couldn't read it: {why}")), ..Seen::default() },
     }
+}
+
+/// The same as from the whole session, for a large file with a row on each line.
+fn by_rows(name: &str) -> Option<Seen> {
+    let mut rows = Slim::new(ENDS);
+    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(name).ok()?);
+    let mut line = vec![];
+    while file.read_until(b'\n', &mut line).ok()? > 0 {
+        if !rows.line(&String::from_utf8_lossy(&line)) {
+            return None;
+        }
+        line.clear();
+    }
+    let (s, long) = rows.finish(&prep::random_id())?;
+    Some(Seen {
+        first: first_line(trace::first_said(&s.msgs)),
+        messages: Some(s.msgs.len()),
+        cleaned_bytes: Some(long),
+        images: pictures::attachments(&s.msgs).count(),
+        turns: trace::turns(&s.msgs),
+        unreadable: None,
+    })
 }
 
 /// The first message is shown to people and to agents, so keys and emails in it are replaced as they would be on

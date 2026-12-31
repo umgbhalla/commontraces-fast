@@ -10,6 +10,7 @@ pub mod pictures;
 pub mod redact;
 pub mod rules;
 pub mod scan;
+pub mod slim;
 mod tables;
 pub mod trace;
 pub mod unicode;
