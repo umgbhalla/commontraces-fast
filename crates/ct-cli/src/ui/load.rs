@@ -71,36 +71,29 @@ fn list(harness: Harness, homes: &Homes, to: &Sender<Msg>, told: &Receiver<bool>
         let _ = to.send(Msg::Listed(harness, known, false));
     }
     loop {
-        if shown {
-            let began = Instant::now();
-            let listed = safely(|| match harness {
-                Harness::Claude => ct_trace::claude::list(homes),
-                Harness::Codex => ct_trace::codex::list(homes),
-            });
-            let listed = listed.unwrap_or_else(|bug| Listed { sessions: vec![], trouble: vec![bug] });
-            let failed = listed.sessions.is_empty() && !before.is_empty();
-            if first || (!failed && listed.sessions != before) {
-                before.clone_from(&listed.sessions);
-                if to.send(Msg::Listed(harness, listed, true)).is_err() {
-                    return;
-                }
-            }
-            first = false;
-            // one that takes long isn't done all the time
-            let rest = LIST.max(began.elapsed() * 10);
-            match told.recv_timeout(rest) {
-                Ok(now) => shown = now,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match told.recv() {
-                Ok(now) => shown = now,
-                Err(_) => return,
+        let began = Instant::now();
+        let listed = safely(|| match harness {
+            Harness::Claude => ct_trace::claude::list(homes),
+            Harness::Codex => ct_trace::codex::list(homes),
+        });
+        let listed = listed.unwrap_or_else(|bug| Listed { sessions: vec![], trouble: vec![bug] });
+        let failed = listed.sessions.is_empty() && !before.is_empty();
+        if first || (!failed && listed.sessions != before) {
+            before.clone_from(&listed.sessions);
+            if to.send(Msg::Listed(harness, listed, true)).is_err() {
+                return;
             }
         }
-        while let Ok(now) = told.try_recv() {
-            shown = now;
+        first = false;
+        // one that takes long isn't done all the time
+        let mut end = began + if shown { LIST } else { LIST * 3 }.max(began.elapsed() * 10);
+        loop {
+            match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(now) if now && !shown => (shown, end) = (now, Instant::now()),
+                Ok(now) => shown = now,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 }

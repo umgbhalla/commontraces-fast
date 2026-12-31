@@ -179,7 +179,13 @@ pub fn run(env: &Env) -> std::io::Result<()> {
             continue;
         }
         screen.show(app.frame(now()));
-        wait = if app.waits() { COLOURS } else { AGES };
+        wait = if app.waits() {
+            COLOURS
+        } else if app.is_at_work() {
+            Duration::from_secs(1)
+        } else {
+            AGES
+        };
         if shows_list != app.shows_list() {
             shows_list = !shows_list;
             for l in &listers {

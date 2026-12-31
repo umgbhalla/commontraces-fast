@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 
 use ct_trace::{Part, Picture, SessionInfo, Status, Step, Totals, Turn, What, Who};
 
+use super::list::{Store, lasted};
 use super::load::{Answer, Ask};
 use super::render::{self, Line, Look};
 use crate::viewer::text::{Colours, Style, Text};
@@ -93,6 +94,8 @@ pub struct Page {
     pub everything: bool,
     raw: Option<Raw>,
     pub words: String,
+    /// The agent whose step is to be picked when it is there.
+    sought: Option<String>,
     now: f64,
 }
 
@@ -123,6 +126,7 @@ impl Page {
             everything: false,
             raw: None,
             words: String::new(),
+            sought: None,
             now: 0.0,
         }
     }
@@ -201,6 +205,97 @@ impl Page {
             (self.picked, self.top) = (first, (first, usize::from(first > 0)));
             self.settle();
         }
+        self.go_sought();
+    }
+
+    /// What the list knows of the agents: how they stand now, what they were asked, their model and time.
+    pub fn learn(&mut self, store: &Store, now: f64) {
+        let mut changed = vec![];
+        for (i, step) in self.steps.iter_mut().enumerate() {
+            let before = step.status;
+            match &mut step.what {
+                What::Agent { verb, name, kind, task, model, sessions, .. } if verb == "started" => {
+                    let Some(s) = sessions.first().and_then(|id| store.get(id)) else { continue };
+                    let was = (before, step.took, model.len(), name.len(), task.head.len());
+                    if matches!(before, Status::Unknown | Status::Running) && s.status != Status::Unknown {
+                        step.status = s.status;
+                    }
+                    // an agent's own time says more than how long its start took
+                    if step.status != Status::Running {
+                        step.took = lasted(s, now).filter(|t| *t > step.took.unwrap_or(0.0)).or(step.took);
+                    }
+                    if !s.model.is_empty() {
+                        model.clone_from(&s.model);
+                    }
+                    if let Some(a) = &s.agent {
+                        if name.is_empty() {
+                            name.clone_from(&a.name);
+                        }
+                        if kind.is_empty() {
+                            kind.clone_from(&a.kind);
+                        }
+                        if task.is_empty() && a.task != *name {
+                            *task = a.task.as_str().into();
+                        }
+                    }
+                    if was != (step.status, step.took, model.len(), name.len(), task.head.len()) {
+                        changed.push(i);
+                    }
+                }
+                What::Workflow { run, agents, .. } => {
+                    let of = |s: &&Arc<SessionInfo>| s.agent.as_ref().is_some_and(|a| a.run.as_ref() == Some(run));
+                    let all: Vec<_> = store.children(&self.info.id).iter().filter(of).collect();
+                    let now = (all.len(), all.iter().filter(|s| s.status == Status::Running).count());
+                    if now.1 > 0 && step.status == Status::Unknown {
+                        step.status = Status::Running;
+                    }
+                    if now != *agents || before != step.status {
+                        *agents = now;
+                        changed.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed.into_iter().for_each(|i| self.forget(i));
+    }
+
+    /// The names of the workflow runs in it.
+    #[must_use]
+    pub fn runs(&self) -> HashMap<String, String> {
+        let named = |s: &Step| match &s.what {
+            What::Workflow { name, run, .. } if !name.is_empty() => Some((run.clone(), name.clone())),
+            _ => None,
+        };
+        self.steps.iter().filter_map(named).collect()
+    }
+
+    /// Go to the step that started an agent, now or when it is read.
+    pub fn seek(&mut self, agent: String) {
+        self.sought = Some(agent);
+        self.go_sought();
+    }
+
+    fn go_sought(&mut self) {
+        let Some(id) = &self.sought else { return };
+        let run = id.rsplit('/').next().unwrap_or(id);
+        let is_it = |s: &Step| match &s.what {
+            What::Agent { verb, sessions, .. } => verb == "started" && sessions.contains(id),
+            What::Workflow { run: r, .. } => r == run,
+            _ => false,
+        };
+        if let Some(at) = self.shown.iter().position(|i| is_it(&self.steps[*i])) {
+            self.sought = None;
+            self.go(at);
+        } else if self.state == State::Ready {
+            self.sought = None;
+        }
+    }
+
+    /// Whether something on the screen is still at work, and its time goes on.
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        self.drawn.keys().any(|i| self.steps.get(*i).is_some_and(|s| s.status == Status::Running))
     }
 
     fn choose_shown(&mut self) {
@@ -230,7 +325,12 @@ impl Page {
         }
         let taller = height != self.area.1;
         self.area = (width, height, column);
-        self.now = now;
+        if now - self.now >= 1.0 {
+            self.now = now;
+            let steps = &self.steps;
+            let at_work = self.drawn.keys().filter(|i| steps.get(**i).is_some_and(|s| s.status == Status::Running));
+            at_work.copied().collect::<Vec<_>>().into_iter().for_each(|i| self.forget(i));
+        }
         let turn = render::colours_turn();
         if turn != self.colours_turn {
             self.colours_turn = turn;

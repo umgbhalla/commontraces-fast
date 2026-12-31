@@ -1,8 +1,8 @@
 ======== 80 columns, closed
-  workflow  review-changes                                         done   1h 12m
+  workflow  review-changes                              4 agents   done   1h 12m
 
 ======== 80 columns, open
-  workflow  review-changes                                         done   1h 12m
+  workflow  review-changes                              4 agents   done   1h 12m
             run wf_12
     script
     const found = await agent('look')

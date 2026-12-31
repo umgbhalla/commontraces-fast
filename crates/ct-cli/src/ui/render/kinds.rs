@@ -39,7 +39,7 @@ pub fn draw(step: &Step, look: &Look) -> Vec<Line> {
         What::Web { query, results, text } => web(p, step, query, results, text),
         What::Asked { questions } => asked(p, step, questions),
         What::Agent { .. } => agent(p, step),
-        What::Workflow { name, run, script, result } => workflow(p, step, (name, run), script, result),
+        What::Workflow { name, run, script, result, agents } => workflow(p, step, (name, run), script, result, *agents),
         What::Plan { items, text } => plan(p, step, items, text),
         What::Tool { .. } => tool(p, step),
         What::Context { kind, text } => words(p, step, "context", kind, text),
@@ -621,8 +621,21 @@ fn agent(p: &mut Page, step: &Step) {
     given(p, step, result);
 }
 
-fn workflow(p: &mut Page, step: &Step, (name, run): (&str, &str), script: &Body, result: &Body) {
+fn workflow(
+    p: &mut Page,
+    step: &Step,
+    (name, run): (&str, &str),
+    script: &Body,
+    result: &Body,
+    (agents, at_work): (usize, usize),
+) {
     let mut how = came_to(step, p.look.now);
+    if agents > 0 {
+        how.insert(0, right(QUIET, many(agents, "agent"), 6));
+    }
+    if at_work > 0 {
+        how.insert(1, right(Style::GOOD, format!("{at_work} at work"), 6));
+    }
     if step.status == Status::Done {
         let time = how.last().is_some_and(Right::is_time);
         how.insert(how.len() - usize::from(time), right(Style::GOOD, "done", 7));

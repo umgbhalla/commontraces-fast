@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ct_trace::{Harness, Homes, SessionInfo, Status, What};
 
 use super::list::{List, Scope, Store, model, title};
-use super::load::{self, Ask, Msg};
+use super::load::{self, Answer, Ask, Msg};
 use super::page::{Kind, Page, State, pictures};
 use super::render::{Look, money, tokens, took, turn_line};
 use crate::guard::safely;
@@ -21,7 +21,7 @@ const BELOW: usize = 1;
 const WIDE: usize = 110;
 
 enum Screen {
-    List(List),
+    List(Box<List>),
     Page(Box<Page>),
 }
 
@@ -63,7 +63,7 @@ impl App {
             store: Store::default(),
             trouble: BTreeMap::new(),
             looked: vec![],
-            screens: vec![Screen::List(List::default())],
+            screens: vec![Screen::List(Box::default())],
             pages: 0,
             typing: None,
             help: false,
@@ -90,6 +90,12 @@ impl App {
             Some(Screen::Page(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether there is a time on the screen that goes on.
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        self.open_page().is_some_and(Page::is_at_work)
     }
 
     /// Whether code on the screen has no colours yet.
@@ -135,14 +141,22 @@ impl App {
                     self.looked.push(harness);
                 }
                 self.store.put(harness, listed.sessions);
+                if let Some(Screen::Page(p)) = self.screens.last_mut() {
+                    p.learn(&self.store, crate::listing::now());
+                }
             }
             Msg::Page(number, answer) => {
                 let page = self.screens.iter_mut().find_map(|s| match s {
                     Screen::Page(p) if p.number == number => Some(p),
                     _ => None,
                 });
-                if let Some(said) = page.and_then(|p| p.take(*answer)) {
+                let Some(p) = page else { return };
+                let is_part = matches!(*answer, Answer::Part(_));
+                if let Some(said) = p.take(*answer) {
                     self.note = Some(said);
+                }
+                if is_part {
+                    p.learn(&self.store, crate::listing::now());
                 }
             }
             Msg::Dark(dark) => {
@@ -334,13 +348,39 @@ impl App {
         if self.store.children(&id).is_empty() {
             self.note = Some("it started no agents".into());
         } else {
-            self.list_of(id, None);
+            self.list_of(Scope::Of(id, None));
         }
     }
 
-    fn list_of(&mut self, id: String, run: Option<String>) {
+    fn list_of(&mut self, scope: Scope) {
         self.tell_shown(false);
-        self.screens.push(Screen::List(List::of(Scope::Of(id, run))));
+        let mut list = List::of(scope);
+        if let Some(p) = self.open_page() {
+            list.runs = p.runs();
+        }
+        self.screens.push(Screen::List(list.into()));
+    }
+
+    /// Go to the session that started this one, at the step that did.
+    fn up(&mut self) {
+        let Some(info) = self.open_page().map(|p| Arc::clone(&p.info)) else { return };
+        let Some(parent) = info.parent.as_ref().and_then(|id| self.store.get(id)).cloned() else {
+            self.note = Some("no other session started this one".into());
+            return;
+        };
+        let sought = info.agent.as_ref().and_then(|a| a.run.clone()).unwrap_or_else(|| info.id.clone());
+        let is_parent = |s: &Screen| matches!(s, Screen::Page(p) if p.info.id == parent.id);
+        if let Some(at) = self.screens.iter().rposition(is_parent) {
+            while self.screens.len() > at + 1 {
+                self.close();
+            }
+        } else {
+            self.close();
+            self.open(&parent);
+        }
+        if let Some(Screen::Page(p)) = self.screens.last_mut() {
+            p.seek(sought);
+        }
     }
 
     fn page_key(&mut self, code: KeyCode) {
@@ -386,6 +426,7 @@ impl App {
                 None => self.note = Some("there is no picture in this step".into()),
             },
             KeyCode::Char('s') => self.agents_of_picked(),
+            KeyCode::Char('u') => self.up(),
             KeyCode::Char('/') => self.typing = Some((Typing::Words, String::new())),
             KeyCode::Char('n') => found(p.next_found(true), &mut self.note),
             KeyCode::Char('N') => found(p.next_found(false), &mut self.note),
@@ -416,11 +457,12 @@ impl App {
                 let known: Vec<_> = sessions.iter().filter_map(|id| self.store.get(id)).cloned().collect();
                 match known.as_slice() {
                     [] => self.toggle(),
-                    [one, ..] => self.open(&Arc::clone(one)),
+                    [one] => self.open(&Arc::clone(one)),
+                    _ => self.list_of(Scope::These(sessions)),
                 }
             }
             Some((id, What::Workflow { run, .. })) if !self.store.children(&id).is_empty() => {
-                self.list_of(id, Some(run));
+                self.list_of(Scope::Of(id, Some(run)));
             }
             Some(_) => self.toggle(),
             None => {}
@@ -535,6 +577,9 @@ impl App {
                     }
                     Scope::All => {
                         t.add(Style::BOLD, &format!("{} sessions, agents too", commas(main + others)));
+                    }
+                    Scope::These(_) => {
+                        t.add(Style::BOLD, &format!("{} agents", commas(l.shown.len())));
                     }
                     Scope::Of(id, _) => {
                         t.add(Style::BOLD, &format!("{} agents", commas(l.shown.len())));
@@ -672,6 +717,7 @@ impl App {
                 ("a A", "the next agent, the one before"),
                 ("J K", "the next turn, the one before"),
                 ("s", "all agents of this session"),
+                ("u", "up to the session that started this one"),
                 ("/ n N", "look for words, the next place, the one before"),
                 (".", "show the harness's bookkeeping too"),
                 ("q", "back"),

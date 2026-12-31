@@ -68,6 +68,7 @@ pub fn call(name: &str, input: &Value, folder: &str, most: usize) -> What {
             result: Body::default(),
         },
         "Workflow" => What::Workflow {
+            agents: (0, 0),
             name: s(input, "name").into(),
             run: s(input, "resumeFromRunId").into(),
             script: body(any(input, &["script", "scriptPath"])),

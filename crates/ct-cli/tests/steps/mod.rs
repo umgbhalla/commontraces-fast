@@ -257,7 +257,7 @@ pub fn all() -> Vec<(&'static str, Vec<Step>)> {
                 Step { status: Status::Running, ..of(What::Agent { verb: "started".into(), name: "write the docs".into(), kind: "general-purpose".into(), task: "Write down how leases end, for people who have never seen the gate".into(), model: "sonnet".into(), sessions: vec!["e".into()], result: Body::default() }) },
             ],
         ),
-        ("workflow", vec![how(Status::Done, 4320.0, What::Workflow { name: "review-changes".into(), run: "wf_12".into(), script: "const found = await agent('look')\nreturn { found }\n".into(), result: "{\"found\": 3, \"worst\": {\"file\": \"src/gate.rs\", \"line\": 41}}".into() })]),
+        ("workflow", vec![how(Status::Done, 4320.0, What::Workflow { agents: (4, 0), name: "review-changes".into(), run: "wf_12".into(), script: "const found = await agent('look')\nreturn { found }\n".into(), result: "{\"found\": 3, \"worst\": {\"file\": \"src/gate.rs\", \"line\": 41}}".into() })]),
         (
             "plan",
             vec![

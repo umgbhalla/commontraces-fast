@@ -227,7 +227,14 @@ pub enum What {
         result: Body,
     },
     /// A run of many agents. The agents are the sessions whose AgentInfo has this run.
-    Workflow { name: String, run: String, script: Body, result: Body },
+    Workflow {
+        name: String,
+        run: String,
+        script: Body,
+        result: Body,
+        /// How many agents it has and how many are at work. A source leaves them 0: the list of sessions knows.
+        agents: (usize, usize),
+    },
     /// The list of things to do, as it was after this step.
     Plan { items: Vec<(Status, String)>, text: Body },
     /// Any other tool.

@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ct_trace::{Harness, SessionInfo, Status};
+use ct_trace::{AgentInfo, Harness, SessionInfo, Status};
 
-use super::render::{Line, tokens};
+use super::render::{Line, tokens, took};
 use crate::sources::age;
 use crate::viewer::text::{Style, Text};
 
@@ -74,6 +74,21 @@ pub enum Scope {
     All,
     /// What a session started, all of it or only one run.
     Of(String, Option<String>),
+    /// These ones.
+    These(Vec<String>),
+}
+
+impl Scope {
+    /// Whether it is about the agents of one session, which are shown by run and phase.
+    fn is_agents(&self) -> bool {
+        matches!(self, Scope::Of(..) | Scope::These(_))
+    }
+}
+
+/// A row of the list: a session by its place in shown, or a heading over the ones that follow.
+enum Row {
+    Session(usize),
+    Heading(String),
 }
 
 #[derive(Default)]
@@ -82,6 +97,9 @@ pub struct List {
     pub filter: String,
     pub shown: Vec<Arc<SessionInfo>>,
     pub picked: usize,
+    /// The names of the workflow runs, where they are known.
+    pub runs: HashMap<String, String>,
+    rows: Vec<Row>,
     top: usize,
     height: usize,
     /// What shown was made of.
@@ -139,6 +157,11 @@ impl List {
             Scope::Of(id, run) => {
                 everything = store.children(id).to_vec();
                 everything.retain(|s| run.is_none() || s.agent.as_ref().is_some_and(|a| a.run == *run));
+                by_phase(&mut everything);
+                &everything
+            }
+            Scope::These(ids) => {
+                everything = ids.iter().filter_map(|id| store.get(id)).cloned().collect();
                 &everything
             }
         };
@@ -147,6 +170,20 @@ impl List {
         let stay = picked.filter(|_| self.picked > 0 && !typed);
         self.picked = stay.and_then(|id| self.shown.iter().position(|s| s.id == id)).unwrap_or(0);
         self.made = Some(now);
+        self.rows = vec![];
+        let mut last = None;
+        for (i, s) in self.shown.iter().enumerate() {
+            if self.scope.is_agents() {
+                let (run, phase) = s.agent.as_ref().map_or((None, ""), |a| (a.run.as_ref(), &*a.phase));
+                if last.is_some_and(|l| l != (run, phase)) || (last.is_none() && run.is_some()) {
+                    let name = run.map_or("started by itself", |r| self.runs.get(r).unwrap_or(r));
+                    let phase = if phase.is_empty() { String::new() } else { format!("  {phase}") };
+                    self.rows.push(Row::Heading(format!("{name}{phase}")));
+                }
+                last = Some((run, phase));
+            }
+            self.rows.push(Row::Session(i));
+        }
     }
 
     #[must_use]
@@ -163,20 +200,26 @@ impl List {
     }
 
     pub fn click(&mut self, row: usize) -> bool {
-        let at = self.top + row;
-        let there = at < self.shown.len();
-        if there {
-            self.picked = at;
+        let at = self.rows.get(self.top + row);
+        if let Some(Row::Session(i)) = at {
+            self.picked = *i;
         }
-        there
+        matches!(at, Some(Row::Session(_)))
     }
 
     pub fn rows(&mut self, store: &Store, home: &str, now: f64, width: usize, height: usize) -> Vec<Line> {
         self.height = height;
-        self.top = self.top.min(self.picked).max((self.picked + 1).saturating_sub(height));
-        self.top = self.top.min(self.shown.len().saturating_sub(height));
-        let rows = self.shown.iter().enumerate().skip(self.top).take(height);
-        rows.map(|(i, s)| row(s, store, home, now, width, i == self.picked)).collect()
+        let at = self.rows.iter().position(|r| matches!(r, Row::Session(i) if *i == self.picked)).unwrap_or(0);
+        // the heading over the first one comes with it
+        let above = at.saturating_sub(usize::from(at > 0 && matches!(self.rows[at - 1], Row::Heading(_))));
+        self.top = self.top.min(above).max((at + 1).saturating_sub(height));
+        self.top = self.top.min(self.rows.len().saturating_sub(height));
+        let one = |r: &Row| match r {
+            Row::Heading(h) => Text::of(Style::BOLD, " ").add(Style::BOLD, h).clone().cut(width).into(),
+            Row::Session(i) if self.scope.is_agents() => agent(&self.shown[*i], store, now, width, *i == self.picked),
+            Row::Session(i) => row(&self.shown[*i], store, home, now, width, *i == self.picked),
+        };
+        self.rows.iter().skip(self.top).take(height).map(one).collect()
     }
 }
 
@@ -212,16 +255,76 @@ pub fn model(name: &str) -> &str {
     }
 }
 
-fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picked: bool) -> Line {
-    let base = if picked { Style::REVERSE } else { Style::PLAIN };
-    let dim = base.and(Style::DIM);
-    let mut t = Text::new();
-    let (mark, how) = match s.status {
+/// The runs in the order they began, and in each its phases in the order they did.
+fn by_phase(all: &mut [Arc<SessionInfo>]) {
+    let key = |s: &SessionInfo| s.agent.as_ref().map(|a| (a.run.clone(), a.phase.clone())).unwrap_or_default();
+    let mut first: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let mut runs: HashMap<Option<String>, usize> = HashMap::new();
+    for (i, s) in all.iter().enumerate() {
+        let k = key(s);
+        runs.entry(k.0.clone()).or_insert(i);
+        first.entry(k).or_insert(i);
+    }
+    all.sort_by_cached_key(|s| {
+        let k = key(s);
+        (runs[&k.0], first[&k])
+    });
+}
+
+/// The mark for how a session stands.
+fn mark(status: Status) -> (&'static str, Style) {
+    match status {
         Status::Running => ("●", Style::GOOD),
         Status::Failed => ("×", Style::BAD),
         Status::Interrupted => ("○", Style::DIM),
         _ => (" ", Style::PLAIN),
-    };
+    }
+}
+
+/// How long a session was at it, or is.
+#[must_use]
+pub fn lasted(s: &SessionInfo, now: f64) -> Option<f64> {
+    let end = if s.status == Status::Running { now } else { s.updated };
+    s.started.map(|start| (end - start).max(0.0))
+}
+
+/// An agent among the others of its session: the folder is the same for all, and what it was asked is what matters.
+fn agent(s: &SessionInfo, store: &Store, now: f64, width: usize, picked: bool) -> Line {
+    let base = if picked { Style::REVERSE } else { Style::PLAIN };
+    let dim = base.and(Style::DIM);
+    let (sign, how) = mark(s.status);
+    let mut t = Text::new();
+    t.add(base, " ").add(base.and(how), sign).add(base, " ");
+    t.add_cell(dim, &age(now, s.updated), 5);
+    t.add_cell(dim, &lasted(s, now).map(took).unwrap_or_default(), 9);
+    let none = AgentInfo::default();
+    let a = s.agent.as_ref().unwrap_or(&none);
+    let right = [
+        (if width >= 100 { 16 } else { 0 }, a.kind.strip_prefix("workflow-subagent").unwrap_or(&a.kind).to_owned()),
+        (if width >= 80 { 18 } else { 0 }, model(&s.model).to_owned()),
+        (if width >= 90 { 8 } else { 0 }, s.tokens.map(tokens).unwrap_or_default()),
+        (if width >= 74 { 13 } else { 0 }, agents(store, s)),
+    ];
+    let room = width.saturating_sub(18 + right.iter().map(|r| r.0).sum::<usize>());
+    let mut what = Text::of(base, title(s));
+    // what a workflow asks begins with the same words from the harness for every agent
+    if !a.task.is_empty() && a.task != title(s) && !a.task.starts_with("[Workflow harness") {
+        what.add(dim, "  ").add(dim, &a.task);
+    }
+    let mut what = what.cut(room.saturating_sub(1));
+    let rest = room.saturating_sub(what.width());
+    t.append(&what).add(base, &" ".repeat(rest));
+    for (w, what) in right.iter().filter(|r| r.0 > 0) {
+        t.add_cell(dim, what, w - 1).add(base, " ");
+    }
+    t.cut(width).into()
+}
+
+fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picked: bool) -> Line {
+    let base = if picked { Style::REVERSE } else { Style::PLAIN };
+    let dim = base.and(Style::DIM);
+    let mut t = Text::new();
+    let (mark, how) = mark(s.status);
     t.add(base, " ").add(base.and(how), mark).add(base, " ");
     t.add_cell(dim, &age(now, s.updated), 5);
     t.add_cell(base.and(Style::CODE), s.harness.map_or("", Harness::name), 8);
@@ -256,4 +359,73 @@ fn row(s: &SessionInfo, store: &Store, home: &str, now: f64, width: usize, picke
         t.add_cell(dim, what, w - 1).add(base, " ");
     }
     t.cut(width).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(id: &str, parent: Option<&str>, run: Option<&str>, phase: &str, at: f64) -> SessionInfo {
+        let agent = parent.map(|_| AgentInfo {
+            name: format!("agent {id}"),
+            run: run.map(str::to_owned),
+            phase: phase.into(),
+            ..AgentInfo::default()
+        });
+        SessionInfo {
+            id: id.into(),
+            title: format!("title {id}"),
+            parent: parent.map(str::to_owned),
+            agent,
+            started: Some(at),
+            updated: at + 60.0,
+            ..SessionInfo::default()
+        }
+    }
+
+    fn texts(l: &mut List, store: &Store, height: usize) -> Vec<String> {
+        l.refresh(store);
+        l.rows(store, "/home/ann", 1000.0, 80, height).iter().map(|r| r.text.as_str().trim().to_owned()).collect()
+    }
+
+    #[test]
+    fn agents_are_under_their_session_by_run_and_phase() {
+        let mut store = Store::default();
+        let all = vec![
+            one("p", None, None, "", 0.0),
+            one("a", Some("p"), None, "", 1.0),
+            one("b", Some("p"), Some("r"), "look", 2.0),
+            one("c", Some("p"), Some("r"), "check", 3.0),
+            one("d", Some("p"), Some("r"), "look", 4.0),
+            one("lost", Some("gone"), None, "", 5.0),
+        ];
+        store.put(Harness::Claude, all);
+        assert_eq!(store.count(), (1, 5));
+        let mut main = List::default();
+        assert!(texts(&mut main, &store, 9)[0].contains("title p") && main.shown.len() == 1);
+        let mut l = List::of(Scope::Of("p".into(), None));
+        l.runs.insert("r".into(), "review".into());
+        let rows = texts(&mut l, &store, 9);
+        let ids: Vec<_> = l.shown.iter().map(|s| &*s.id).collect();
+        assert_eq!(ids, ["a", "b", "d", "c"]);
+        assert_eq!((&*rows[1], &*rows[4]), ("review  look", "review  check"));
+        l.step(9);
+        let rows = texts(&mut l, &store, 2);
+        assert!(rows[0] == "review  check" && rows[1].contains("agent c"), "{rows:?}");
+        l.filter = "agent d".into();
+        texts(&mut l, &store, 9);
+        assert_eq!(l.session().unwrap().id, "d");
+    }
+
+    #[test]
+    fn the_picked_session_stays_picked() {
+        let mut store = Store::default();
+        store.put(Harness::Codex, vec![one("a", None, None, "", 1.0), one("b", None, None, "", 2.0)]);
+        let mut l = List::default();
+        l.refresh(&store);
+        l.step(1);
+        store.put(Harness::Claude, vec![one("c", None, None, "", 3.0)]);
+        l.refresh(&store);
+        assert_eq!((l.picked, &*l.session().unwrap().id), (2, "a"));
+    }
 }
