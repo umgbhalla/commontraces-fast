@@ -1,0 +1,336 @@
+//! The viewer in a real terminal: ct runs on a pty, and what it writes is read by a terminal emulator.
+
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)] // clippy.toml allows it in tests, but not in what they call
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
+use rustix_openpty::rustix::termios::Winsize;
+
+#[derive(Clone, Default)]
+struct Heard(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl EventListener for Heard {
+    fn send_event(&self, e: Event) {
+        self.0.lock().unwrap().push(format!("{e:?}"));
+    }
+}
+
+struct Size(usize, usize);
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+struct Viewer {
+    child: Child,
+    keys: File,
+    from: Receiver<Vec<u8>>,
+    term: Term<Heard>,
+    parser: Processor,
+    heard: Heard,
+    raw: Vec<u8>,
+    size: (usize, usize),
+}
+
+impl Viewer {
+    fn start(home: &Path, columns: u16, rows: u16) -> Viewer {
+        let size = Winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
+        let pty = rustix_openpty::openpty(None, Some(&size)).unwrap();
+        let end = || Stdio::from(pty.user.try_clone().unwrap());
+        let child = Command::new(env!("CARGO_BIN_EXE_ct"))
+            .env_clear()
+            .env("HOME", home)
+            .env("TZ", "UTC")
+            .env("TERM", "xterm-256color")
+            .current_dir(home)
+            .stdin(end())
+            .stdout(end())
+            .stderr(end())
+            .spawn()
+            .unwrap();
+        let (to, from) = channel();
+        let mut read = File::from(pty.controller.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut b = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = read.read(&mut b) {
+                if to.send(b[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        let (heard, size) = (Heard::default(), (usize::from(columns), usize::from(rows)));
+        let term = Term::new(Config::default(), &Size(size.0, size.1), heard.clone());
+        let keys = File::from(pty.controller);
+        Viewer { child, keys, from, term, parser: Processor::new(), heard, raw: vec![], size }
+    }
+
+    fn row(&self, row: usize) -> String {
+        let line = &self.term.grid()[Line(row as i32)];
+        let cells = (0..self.size.0).map(|c| &line[Column(c)]);
+        let text: String = cells.filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER)).map(|c| c.c).collect();
+        text.trim_end().to_owned()
+    }
+
+    fn screen(&self) -> String {
+        (0..self.size.1).map(|r| self.row(r) + "\n").collect()
+    }
+
+    /// Wait for the screen to be what it should.
+    fn until(&mut self, what: &str, fits: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = self.screen();
+            if fits(&s) {
+                return s;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            match self.from.recv_timeout(left) {
+                Ok(b) => {
+                    self.raw.extend(&b);
+                    self.parser.advance(&mut self.term, &b);
+                }
+                Err(_) => panic!("never came: {what}\n{s}"),
+            }
+        }
+    }
+
+    fn has(&mut self, text: &str) -> String {
+        self.until(text, |s| s.contains(text))
+    }
+
+    fn keys(&mut self, s: &str) {
+        self.keys.write_all(s.as_bytes()).unwrap();
+    }
+
+    /// Wait for ct to end, and for the terminal to be as it was.
+    fn ends(mut self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "ct is still running");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        while let Ok(b) = self.from.recv_timeout(Duration::from_millis(200)) {
+            self.parser.advance(&mut self.term, &b);
+        }
+        assert!(status.success(), "{status}");
+        let m = *self.term.mode();
+        assert!(!m.contains(TermMode::ALT_SCREEN) && m.contains(TermMode::SHOW_CURSOR | TermMode::LINE_WRAP));
+        assert!(!m.intersects(TermMode::MOUSE_MODE | TermMode::BRACKETED_PASTE | TermMode::SGR_MOUSE));
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn quoted(s: &str) -> String {
+    ct_core::json::dumps(&s.into(), ct_core::json::Style::PLAIN)
+}
+
+fn user(text: &str, folder: &str) -> String {
+    format!(
+        "{{\"type\":\"user\",\"uuid\":\"u\",\"cwd\":{},\"timestamp\":\"2026-12-01T12:04:00Z\",\"message\":{{\"role\":\"user\",\"content\":{}}}}}\n",
+        quoted(folder),
+        quoted(text)
+    )
+}
+
+fn assistant(blocks: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"a\",\"timestamp\":\"2026-12-01T12:05:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{blocks}]}}}}\n"
+    )
+}
+
+fn result(id: &str, text: &str, failed: bool) -> String {
+    format!(
+        "{{\"type\":\"user\",\"uuid\":\"r\",\"timestamp\":\"2026-12-01T12:05:02.1Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"is_error\":{failed},\"content\":{}}}]}}}}\n",
+        quoted(text)
+    )
+}
+
+/// A session, and when it was last changed: so many seconds ago.
+fn put(home: &Path, name: &str, text: &str, ago: u64) {
+    let path = home.join(".claude/projects/p").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    let at = std::time::SystemTime::now() - Duration::from_secs(ago);
+    File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+}
+
+fn talk(home: &Path) -> String {
+    let work = home.join("hub/parser").to_string_lossy().into_owned();
+    let call = |id: &str, command: &str| {
+        format!("{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"{command}\"}}}}")
+    };
+    user("Fix the parser so empty input works", &work)
+        + &assistant("{\"type\":\"thinking\",\"thinking\":\"the guard may be late\"}")
+        + &assistant("{\"type\":\"text\",\"text\":\"The guard runs before the check.\"}")
+        + &assistant(&call("t1", "cargo test -p parser"))
+        + &result("t1", "running 3 tests\nall passed", false)
+        + &assistant(&call("t2", "cargo fmt --check"))
+        + &result("t2", "Diff in src/parse.rs", true)
+        + &user("Thank you", &work)
+}
+
+#[test]
+fn a_session_from_the_list_to_its_calls_and_back() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    put(home, "one.jsonl", &talk(home), 5);
+    put(home, "two.jsonl", &user(&"why does search miss 中文 ".repeat(9), "/srv/kb"), 7300);
+    for (columns, rows) in [(80, 24), (120, 40), (200, 60)] {
+        let mut v = Viewer::start(home, columns, rows);
+        let s = v.until("both titles", |s| s.contains("Fix the parser") && s.contains("why does search"));
+        assert!(s.lines().next().unwrap().trim_end().ends_with("raw, on this Mac") || !cfg!(target_os = "macos"));
+        assert!(s.starts_with(" 2 sessions ") && s.contains(" now  claude   ~/hub/parser"), "{s}");
+        assert!(s.contains(" 2h   claude   /srv/kb"), "{s}");
+        v.keys("\r");
+        let s = v.has("Thank you");
+        for want in [
+            "you  1 Dec 12:04",
+            "claude  1 Dec 12:05",
+            "> thinking  the guard may",
+            "> Bash  cargo test -p parser",
+            "ok 2.1s",
+            "failed 2.1s",
+        ] {
+            assert!(s.contains(want) || rows == 24, "{want}\n{s}");
+        }
+        assert!(!s.contains("all passed") && s.contains("raw, on this"), "{s}");
+        // to the first call, by its place on the screen
+        for _ in 0..2 {
+            v.keys("k");
+        }
+        v.keys("\r");
+        v.until("the call opened", |s| s.contains("command: cargo") && s.contains("it "));
+        v.keys("\x7f");
+        v.until("the call folded", |s| !s.contains("command: cargo"));
+        v.keys("?");
+        v.has("ctrl-c");
+        v.keys(" qq");
+        v.ends();
+    }
+}
+
+#[test]
+fn a_filter_and_a_mouse() {
+    let home = tempfile::tempdir().unwrap();
+    for n in 0..300 {
+        put(
+            home.path(),
+            &format!("s{n}.jsonl"),
+            &user(&format!("task number {n}: Größe{}", " and more".repeat(20)), "/w/x"),
+            n * 60,
+        );
+    }
+    let mut v = Viewer::start(home.path(), 90, 24);
+    v.has("300 sessions");
+    v.has("task number 7:");
+    v.keys("/217 GRÖSSE");
+    v.has("0 fit");
+    v.keys("\x7f\x7f\x7f\x7f\x7f\x7fgrö");
+    let s = v.has("   1 fit");
+    assert!(s.contains("task number 217") && !s.contains("task number 7:"), "{s}");
+    v.keys("\r\x1b");
+    v.until("no filter", |s| !s.contains("filter:"));
+    v.keys("G");
+    v.has("task number 299:");
+    v.keys("g");
+    v.has("task number 0:");
+    v.keys("\x1b[<65;5;5M"); // the wheel, then a click on the third row
+    v.keys("\x1b[<0;5;5M\r");
+    v.until("the third session", |s| s.contains("you  1 Dec") && s.contains("task number 2:"));
+    v.keys("\x03");
+    v.ends();
+}
+
+/// Nothing in a session, its folder or its name reaches the terminal as a control.
+#[test]
+fn hostile_text_is_only_shown() {
+    let home = tempfile::tempdir().unwrap();
+    let evil = "\x1b]0;owned\x07\x1b[2J\x1b[?1049l\u{9b}31m\u{202e}gnp.exe \x1b[6n\x1bPq\x1b\\ 👨‍👩‍👧‍👦 end";
+    let text =
+        user(evil, &format!("/tmp/{evil}")) + &assistant(&format!("{{\"type\":\"text\",\"text\":{}}}", quoted(evil)));
+    put(home.path(), "a\x1b[31mb.jsonl", &text, 5);
+    let mut v = Viewer::start(home.path(), 160, 30);
+    let s = v.until("both", |s| s.matches("^[]0;owned^G^[[2J").count() >= 3);
+    assert!(s.contains("<9B>31m<202E>gnp.exe"), "{s}");
+    v.keys("\r");
+    v.has("enter opens a line");
+    let heard = v.heard.0.lock().unwrap().clone();
+    assert!(!heard.iter().any(|e| e.contains("owned") || e.contains("PtyWrite") || e.contains("Title")), "{heard:?}");
+    assert!(v.term.mode().contains(TermMode::ALT_SCREEN) && !v.term.mode().contains(TermMode::SHOW_CURSOR));
+    let raw = String::from_utf8_lossy(&v.raw).into_owned();
+    assert!(!raw.contains("\x1b]") && !raw.contains("\x1bP") && !raw.contains('\u{9b}') && !raw.contains('\u{202e}'));
+    v.keys("qq");
+    v.ends();
+}
+
+#[test]
+fn a_long_session_reads_the_same_both_ways() {
+    let home = tempfile::tempdir().unwrap();
+    let mut text = String::new();
+    for n in 0..3000 {
+        text += &user(&format!("message {n} {}", "word ".repeat(n % 90)), "/w");
+    }
+    put(home.path(), "long.jsonl", &text, 5);
+    let mut v = Viewer::start(home.path(), 90, 30);
+    v.has("message 0");
+    v.keys("\r");
+    v.has("message 2999");
+    v.keys("g");
+    v.until("the start", |s| s.contains("message 0 ") || s.contains("message 0\n"));
+    // down by pages: every message comes by
+    let mut next = 0;
+    while next < 400 {
+        let s = v.until("the next message", |s| s.contains(&format!("message {next}")));
+        while s.contains(&format!("message {next}")) {
+            next += 1;
+        }
+        v.keys(" ");
+    }
+    v.keys("G");
+    v.has("message 2999");
+    v.has("100%");
+    v.keys("bbbbbbbbbbbbbbbbbbbb");
+    v.until("further up", |s| s.contains("message 292"));
+    v.keys("\x03");
+    v.ends();
+}
+
+#[test]
+fn stops_on_a_signal_and_without_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let mut v = Viewer::start(home.path(), 80, 24);
+    v.has("No agent sessions were found");
+    let pid = rustix::process::Pid::from_child(&v.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    v.ends();
+    let out = Command::new(env!("CARGO_BIN_EXE_ct")).env("HOME", home.path()).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none(), "ct wrote something");
+}

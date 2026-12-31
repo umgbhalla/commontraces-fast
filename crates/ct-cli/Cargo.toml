@@ -15,13 +15,21 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 ct-core.workspace = true
 jiff.workspace = true
+memchr.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 sha2.workspace = true
+signal-hook.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
+alacritty_terminal.workspace = true
+rustix-openpty.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -15,6 +15,7 @@ ct-core = { path = "crates/ct-core" }
 ct-gitleaks = { path = "crates/ct-gitleaks" }
 ct-cli = { path = "crates/ct-cli" }
 aho-corasick = "1"
+alacritty_terminal = "0.26"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 crossterm = "0.29"
@@ -26,10 +27,13 @@ memchr = "2"
 regex = "1"
 regex-automata = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustix-openpty = "0.2"
 rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
 sha2 = "0.10"
+signal-hook = "0.3"
 tar = "0.4"
 tempfile = "3"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 ureq = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }

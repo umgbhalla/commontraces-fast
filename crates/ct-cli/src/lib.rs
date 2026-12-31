@@ -7,6 +7,7 @@ pub mod env;
 pub mod folders;
 pub mod sources;
 pub mod sqlite;
+pub mod viewer;
 
 /// This program's own version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -215,35 +215,51 @@ pub struct Discovered {
     pub skipped: Vec<String>,
 }
 
-/// Every session on this machine. Each place is looked in on a thread of its own.
+/// Every session on this machine.
 #[must_use]
 pub fn discover(env: &Env, include_sub: bool) -> Discovered {
-    let mut out = Discovered::default();
-    let places = sources(env);
+    let all = std::sync::Mutex::new(Vec::new());
+    let skipped = discover_each(env, include_sub, |found| {
+        all.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(found);
+    });
+    let mut sessions = all.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions.sort_by(|a, b| b.modified.total_cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    Discovered { sessions, skipped }
+}
+
+/// Look in each place on a thread of its own, and give what is found as it is found. Returns the databases that
+/// couldn't be read, and why.
+pub fn discover_each(env: &Env, include_sub: bool, give: impl Fn(Vec<Session>) + Sync) -> Vec<String> {
+    let (places, give) = (sources(env), &give);
+    let mut skipped = Vec::new();
     std::thread::scope(|scope| {
         let looks: Vec<_> = places
             .iter()
             .filter(|s| s.base.is_dir())
             .map(|s| {
-                scope.spawn(move || s.files(include_sub).iter().map(|f| s.sessions(f, include_sub)).collect::<Vec<_>>())
+                scope.spawn(move || {
+                    let (mut found, mut skipped) = (Vec::new(), Vec::new());
+                    for f in s.files(include_sub) {
+                        match s.sessions(&f, include_sub) {
+                            Ok(some) => found.extend(some),
+                            Err(e) => skipped.push(e),
+                        }
+                    }
+                    if !found.is_empty() {
+                        give(found);
+                    }
+                    skipped
+                })
             })
             .collect();
         for look in looks {
             match look.join() {
-                Ok(found) => {
-                    for f in found {
-                        match f {
-                            Ok(s) => out.sessions.extend(s),
-                            Err(e) => out.skipped.push(e),
-                        }
-                    }
-                }
+                Ok(some) => skipped.extend(some),
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
     });
-    out.sessions.sort_by(|a, b| b.modified.total_cmp(&a.modified));
-    out
+    skipped
 }
 
 /// The project folder a session ran in, if the harness records it.
