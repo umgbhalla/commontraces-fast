@@ -180,7 +180,7 @@ impl<'a> Page<'a> {
         self.beside(Text::of(Style::DIM, &format!("    {name}")), draw);
     }
 
-    fn edge(&self) -> usize {
+    pub fn edge(&self) -> usize {
         self.width.min(RIGHT)
     }
 

@@ -238,7 +238,7 @@ impl Draw<'_> {
         if picture {
             self.say(Style::DIM, "[picture] ");
         }
-        if said.is_empty() || place.contains(said) && !url.contains("://") {
+        if said.is_empty() || names(&place, said) && !url.contains("://") {
             self.say(Style::UNDER, &place);
             return;
         }
@@ -376,6 +376,11 @@ impl Draw<'_> {
     }
 }
 
+/// Whether a file is called this, with or without the line in it.
+fn names(place: &str, said: &str) -> bool {
+    place.ends_with(said) || place.split(':').next().is_some_and(|file| file.ends_with(said))
+}
+
 pub fn tick(done: bool) -> &'static str {
     if done { "[x] " } else { "[ ] " }
 }
@@ -413,4 +418,32 @@ fn fit(widths: Vec<usize>, room: usize) -> Option<Vec<usize>> {
         w.min(most) + more
     };
     Some(widths.iter().map(|w| give(*w)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(source: &str, width: usize) -> Vec<String> {
+        let look = Look { width, open: false, folder: "/w", home: "/h", now: 0.0 };
+        draw(&look, source, width, 100).0.iter().map(|l| l.text.as_str().trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_table_too_wide_for_columns_is_a_list() {
+        let table = "| Name | Size | Where | Why |\n|--|--|--|--|\n| a long name | very large | far away | who knows |\n| b | | | |\n";
+        let want =
+            ["• Name: a long name", "  Size: very large", "  Where: far away", "  Why: who knows", "", "• Name: b"];
+        assert_eq!(rows(table, 30)[..6], want);
+        assert!(rows(table, 60)[1].starts_with("───"));
+    }
+
+    #[test]
+    fn nothing_that_was_written_is_lost() {
+        assert_eq!(
+            rows("a <b>c</b>\n<x>\nd [e](/w/f.rs:3) ![h.png](h.png) [f.rs](/w/f.rs:3)", 60),
+            ["a <b>c</b>", "<x>", "d e (f.rs:3) [picture] h.png f.rs:3"]
+        );
+        assert_eq!(rows("1. a\n\n   b\n2. \n\n> c\n>\n> - d", 60), ["1. a", "", "   b", "2.", "", "│ c", "│", "│ • d"]);
+    }
 }

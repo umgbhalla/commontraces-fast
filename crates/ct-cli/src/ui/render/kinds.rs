@@ -53,7 +53,7 @@ pub fn draw(step: &Step, look: &Look) -> Vec<Line> {
 
 fn first_line(b: &Body) -> String {
     // the marks of markdown are only in the way on one line
-    one_line(&b.head, 400).replace("**", "").replace('`', "")
+    one_line(&b.head, 400).replace("**", "").replace('`', "").replace(" ## ", " ").replace(" ### ", " ")
 }
 
 /// A body as markdown, under the first line.
@@ -98,9 +98,9 @@ fn is_markdown(line: &str) -> bool {
 fn code(p: &mut Page, what: &str, b: &Body, from: Option<usize>) {
     let all: Vec<&str> = lines(b.head.strip_suffix('\n').unwrap_or(&b.head)).map(|l| l.0).collect();
     let tail: Vec<&str> = lines(b.tail.strip_suffix('\n').unwrap_or(&b.tail)).map(|l| l.0).collect();
-    let last = from.unwrap_or(0) + all.len() + b.cut_lines + tail.len();
+    let last = from.unwrap_or(0).saturating_add(all.len() + b.cut_lines + tail.len());
     let digits = if from.is_some() { last.to_string().len().max(3) } else { 0 };
-    let after = from.map(|n| n + b.head.matches('\n').count() + b.cut_lines);
+    let after = from.map(|n| n.saturating_add(b.head.matches('\n').count() + b.cut_lines));
     part(p, what, &all, from, digits);
     p.gap(WIDE, b);
     if !b.tail.is_empty() {
@@ -116,10 +116,10 @@ fn part(p: &mut Page, what: &str, all: &[&str], from: Option<usize>, digits: usi
             return p.leave(all.len() - i);
         }
         let text = paint(l, ink.as_ref().and_then(|c| c.get(i)), Style::PLAIN, &[], Style::PLAIN);
-        for (y, row) in text.split(p.width - WIDE - gutter).into_iter().enumerate() {
+        for (y, row) in text.split(p.width.saturating_sub(WIDE + gutter)).into_iter().enumerate() {
             let mut t = Text::of(Style::PLAIN, &" ".repeat(WIDE));
             match from.filter(|_| y == 0) {
-                Some(n) => t.add(Style::DIM, &format!("{:>digits$}  ", n + i)),
+                Some(n) => t.add(Style::DIM, &format!("{:>digits$}  ", n.saturating_add(i))),
                 None => t.pad(Style::PLAIN, WIDE + gutter),
             };
             t.append(&row);
@@ -361,12 +361,14 @@ fn edited(p: &mut Page, step: &Step, files: &[FileChange], said: &Body) {
         // so many files are a list
         _ => Some(0),
     };
+    let has_lines =
+        |f: &FileChange| each != Some(0) && !f.hunks.is_empty() && (each.is_none() || f.kind != ChangeKind::Deleted);
     for (i, f) in files[..shown].iter().enumerate() {
-        if i > 0 && each != Some(0) {
+        if i > 0 && (has_lines(f) || has_lines(&files[i - 1])) {
             p.push(Text::new());
         }
         file_head(p, step, f, i == 0);
-        if each != Some(0) && (p.look.open || f.kind != ChangeKind::Deleted) {
+        if has_lines(f) || f.cut {
             diff::draw(p, f, each);
         }
     }
@@ -413,7 +415,7 @@ fn read(p: &mut Page, step: &Step) {
     let What::Read { paths, lines: part, text, pictures: shown } = &step.what else { return };
     let mut how = came_to(step, p.look.now);
     if let Some((from, n)) = part.filter(|l| l.1 > 0) {
-        how.insert(0, right(QUIET, format!("lines {from}-{}", from + n - 1), 5));
+        how.insert(0, right(QUIET, format!("lines {from}-{}", from.saturating_add(n - 1)), 5));
     } else if paths.len() < 2 && shown.is_empty() && !text.is_empty() && step.status != Status::Failed {
         let n = text.head.lines().count() + text.cut_lines + text.tail.lines().count();
         how.insert(0, right(QUIET, many(n, "line"), 3));

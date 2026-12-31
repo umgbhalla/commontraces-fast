@@ -54,7 +54,7 @@ pub fn draw(page: &mut Page, file: &FileChange, most: Option<usize>) {
             _ => (Style::PLAIN, Style::PLAIN, Style::PLAIN),
         };
         let code = paint(row.line, ink.as_ref().and_then(|c| c.get(i)), base, &row.marks, word);
-        let room = page.width.saturating_sub(WIDE + gutter.width + 2);
+        let room = page.width.saturating_sub(WIDE + gutter.width + 2).max(2);
         let parts = if most.is_some() { vec![code.cut(room)] } else { code.split(room) };
         for (n, part) in parts.iter().enumerate() {
             let mut t = Text::of(Style::PLAIN, &" ".repeat(WIDE));
@@ -62,7 +62,7 @@ pub fn draw(page: &mut Page, file: &FileChange, most: Option<usize>) {
             let mark = if n == 0 { row.sign } else { ' ' };
             t.add(sign, &format!("{mark} ")).append(part);
             if row.sign != ' ' {
-                t.pad(base, page.width);
+                t.pad(base, page.edge());
             }
             page.push(Line { text: t, waits: ink.is_none() });
         }
@@ -85,8 +85,8 @@ fn rows(h: &Hunk) -> Vec<Row<'_>> {
         let near = changed(i) || changed(i + 1) || i > 0 && changed(i - 1);
         let numbers = (old.filter(|_| *sign != '+'), new.filter(|_| *sign != '-'));
         out.push(Row { sign: *sign, line, old: numbers.0, new: numbers.1, marks: std::mem::take(&mut marks[i]), near });
-        old = old.map(|n| n + usize::from(*sign != '+'));
-        new = new.map(|n| n + usize::from(*sign != '-'));
+        old = old.map(|n| n.saturating_add(usize::from(*sign != '+')));
+        new = new.map(|n| n.saturating_add(usize::from(*sign != '-')));
     }
     out
 }
