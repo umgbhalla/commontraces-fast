@@ -68,7 +68,10 @@ impl Home {
     }
 
     fn python(&self, args: &[&str]) -> Said {
-        self.run(Command::new("python3").arg(repo().join("cli/commontraces.py")).args(args))
+        // Its random ids can be all digits, which its rules may take for a card number. Here they never are.
+        let start = "import runpy, secrets, sys; secrets.token_hex = lambda n: 'ab' * n; del sys.argv[0]; \
+                     runpy.run_path(sys.argv[0], run_name='__main__')";
+        self.run(Command::new("python3").args(["-c", start]).arg(repo().join("cli/commontraces.py")).args(args))
     }
 
     /// Everything in what the Python cli keeps, and in the agents' own files.

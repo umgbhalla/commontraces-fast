@@ -37,7 +37,17 @@ pub struct Cleaned {
 /// 16 hex digits at random: the id of a trace, which says nothing about the session it is from.
 #[must_use]
 pub fn random_id() -> String {
-    format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())
+    let at_random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    an_id(std::iter::repeat_with(at_random))
+}
+
+/// The first of these numbers whose hex digits cleaning leaves as they are. The id is in the trace while that is
+/// cleaned, and digits alone can pass for a card number: one id in 12,500 did, and became [CARD_1].
+fn an_id(mut numbers: impl Iterator<Item = u64>) -> String {
+    let survives =
+        |id: &String| id.contains(|c: char| c.is_ascii_alphabetic()) && Redactor::new().apply_rules(id, "") == *id;
+    let id = numbers.by_ref().map(|n| format!("{n:016x}")).find(survives);
+    id.unwrap_or_else(|| "a".repeat(16)) // only when the numbers run out
 }
 
 /// A text file as Python reads one: what isn't UTF-8 replaced, and every line ended by \n.
@@ -135,6 +145,26 @@ mod tests {
         ] {
             let c = prep(&Env::of(&home, &[vars]), &name, true, None, &mut |_| {}).unwrap();
             assert!(matches!(&c.gitleaks, Pass::Failed(w) if w.contains(why)), "{:?}", c.gitleaks);
+        }
+    }
+
+    #[test]
+    fn the_id_survives_cleaning() {
+        let cleaned = |id: &str| {
+            let text = trace::to_sts(&"codex".into(), &ct_core::json::Value::Null, &[], "", id);
+            Redactor::new().apply_structured(&text).unwrap()
+        };
+        let bad = ["9111659905953295", "4111111111111111"];
+        assert!(bad.iter().all(|id| cleaned(id).contains("[CARD_1]")));
+        let numbers = bad.map(|id| u64::from_str_radix(id, 16).unwrap());
+        // digits only is never taken, a card number or not
+        let numbers = numbers.into_iter().chain([0x1234_5678_9012_3456, 0x9111_6599_0595_329a]);
+        let id = an_id(numbers);
+        assert_eq!(id, "911165990595329a");
+        assert!(cleaned(&id).contains(&format!("\"id\": \"{id}\"")), "{}", cleaned(&id));
+        for _ in 0..20_000 {
+            let id = random_id();
+            assert!(id.len() == 16 && cleaned(&id).contains(&id), "{id}");
         }
     }
 
