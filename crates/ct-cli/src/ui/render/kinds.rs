@@ -238,12 +238,16 @@ fn typed(s: &str, width: usize, most: usize) -> (Vec<Line>, usize) {
 /// One dim line with the first words of it, and all of it when it is open.
 fn words(p: &mut Page, step: &Step, verb: &str, kind: &str, text: &Body) {
     let unknown = matches!(step.what, What::Unknown { .. });
-    let how = came_to(step, p.look.now);
+    let mut how = came_to(step, p.look.now);
+    // a note that it was interrupted says so once
+    if kind == "interrupted" {
+        how.retain(|r| r.is_time());
+    }
     let bad = step.status == Status::Failed;
     let ink = if bad { Style::BAD } else { QUIET };
     let mut what = Text::of(if unknown { CHANGED } else { ink }, kind);
     let said = first_line(text);
-    if !said.is_empty() && !(p.look.open && kind.len() > 1) {
+    if !said.is_empty() && said != kind && !(p.look.open && kind.len() > 1) {
         what.add(QUIET, if kind.is_empty() { "" } else { "  " }).add(ink, &said);
     }
     if p.look.open && kind.is_empty() && how.is_empty() {
@@ -660,8 +664,8 @@ fn plan(p: &mut Page, step: &Step, items: &[(Status, String)], text: &Body) {
             Status::Interrupted => ("[-] ", QUIET, QUIET),
             Status::Unknown => ("[ ] ", Style::PLAIN, Style::PLAIN),
         };
-        let rows = Text::of(ink, &one_line(item, 1000)).split(p.width - WHAT - 4);
-        let rows = if p.look.open { rows } else { rows.into_iter().take(1).collect() };
+        let (text, room) = (Text::of(ink, &one_line(item, 1000)), p.width - WHAT - 4);
+        let rows = if p.look.open { text.split(room) } else { vec![text.cut(room)] };
         for (i, r) in rows.iter().enumerate() {
             let mut t = Text::of(look, if i == 0 { mark } else { "    " });
             t.append(r);
