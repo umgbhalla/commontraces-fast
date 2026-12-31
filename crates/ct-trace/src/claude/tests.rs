@@ -341,6 +341,27 @@ fn bad_rows_cost_only_themselves() {
 }
 
 #[test]
+fn attachments_say_what_they_are() {
+    let home = Home::new();
+    let of = |n, a| row("attachment", n, n - 1, json!({ "attachment": a }));
+    home.session(&[
+        prompt(1, 0, "go"),
+        of(2, json!({"type": "output_style", "style": "brief"})),
+        of(3, json!({"type": "output_style_instructions", "content": "Be brief."})),
+        of(4, json!({"type": "unknown_command_fallback"})),
+    ]);
+    let mut t = home.open();
+    let (steps, _) = all(t.as_mut());
+    let said = steps.iter().filter_map(|s| match &s.what {
+        What::Context { kind, text } => Some((kind.as_str(), text.head.as_str())),
+        _ => None,
+    });
+    let expected = [("output style", "brief"), ("output style", "Be brief."), ("unknown command", "")];
+    assert_eq!(said.collect::<Vec<_>>(), expected);
+    assert!(t.unknown().is_empty());
+}
+
+#[test]
 fn a_large_session_gives_its_end_first() {
     let home = Home::new();
     let long = "y".repeat(100_000);

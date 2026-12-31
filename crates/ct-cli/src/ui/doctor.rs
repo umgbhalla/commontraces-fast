@@ -58,6 +58,7 @@ fn try_one(homes: &Homes, s: &SessionInfo) -> Result<(usize, BTreeMap<String, us
 /// ct doctor
 pub fn doctor(env: &Env, all: bool, as_json: bool) -> Done<u8> {
     const SOME: usize = 400;
+    const LARGE: u64 = 16 << 20;
     let homes = super::homes(env);
     let mut out = ct_core::json::Map::new();
     let mut progress = Progress::new(!as_json);
@@ -75,13 +76,17 @@ pub fn doctor(env: &Env, all: bool, as_json: bool) -> Done<u8> {
             sessions = (0..SOME).map(|i| sessions[(i as f64 * every) as usize]).collect();
         }
         let (next, sum) = (AtomicUsize::new(0), Mutex::new(Count::default()));
+        // a large one is read on several threads as it is, and several of them would fill the memory
+        let large = Mutex::new(());
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6));
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
                     while let Some(s) = sessions.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let alone = (s.bytes > LARGE).then(|| large.lock().unwrap_or_else(PoisonError::into_inner));
                         let began = Instant::now();
                         let one = try_one(&homes, s);
+                        drop(alone);
                         let mut c = sum.lock().unwrap_or_else(PoisonError::into_inner);
                         c.slowest = c.slowest.max(began.elapsed().as_secs_f64());
                         match one {

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -478,6 +478,32 @@ fn from_journal(log: &Path, m: &mut Meta) {
     }
 }
 
+/// Which of these are in a log. It is gone through piece by piece: a log can be larger than the memory it is worth.
+fn which(mut log: impl Read, mut wanted: Vec<(usize, &[u8])>, piece: usize) -> Vec<usize> {
+    // the end of a piece is kept, for one that begins in it
+    let keep = wanted.iter().map(|w| w.1.len()).max().unwrap_or(1).saturating_sub(1);
+    let mut text = vec![0; piece + keep];
+    let (mut kept, mut out) = (0, vec![]);
+    while !wanted.is_empty() {
+        let n = match log.read(&mut text[kept..]) {
+            Ok(0) => break,
+            Ok(n) => kept + n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        wanted.retain(|(i, call)| {
+            let there = memchr::memmem::find(&text[..n], call).is_some();
+            if there {
+                out.push(*i);
+            }
+            !there
+        });
+        kept = keep.min(n);
+        text.copy_within(n - kept..n, 0);
+    }
+    out
+}
+
 /// An agent of an agent lies in the same folder as the others: only the log that has the call says who started it.
 fn owners(projects: &Path, files: &mut [Seen]) -> bool {
     let folder = |p: &str| p.rsplit_once('/').map_or("", |(f, _)| f).to_string();
@@ -489,13 +515,14 @@ fn owners(projects: &Path, files: &mut [Seen]) -> bool {
     let mut calls: Vec<(usize, String)> = vec![];
     for found in in_threads(&near, |i| {
         let f = &files[*i];
-        let text = std::fs::read(projects.join(&f.path)).unwrap_or_default();
-        let ours = wanted.iter().filter(|w| {
-            **w != *i && files[**w].meta.depth == f.meta.depth + 1 && folder(&files[**w].path) == folder(&f.path)
+        let ours = wanted.iter().copied().filter(|w| {
+            *w != *i && files[*w].meta.depth == f.meta.depth + 1 && folder(&files[*w].path) == folder(&f.path)
         });
-        let ours = ours.filter(|w| memchr::memmem::find(&text, files[**w].meta.call.as_bytes()).is_some());
+        let ours: Vec<(usize, &[u8])> = ours.map(|w| (w, files[w].meta.call.as_bytes())).collect();
         let id = spot(&f.path, &f.head).agent.unwrap_or("").to_string();
-        ours.map(|w| (*w, id.clone())).collect::<Vec<_>>()
+        let log = if ours.is_empty() { None } else { File::open(projects.join(&f.path)).ok() };
+        let has = log.map(|l| which(l, ours, 1 << 20)).unwrap_or_default();
+        has.into_iter().map(|w| (w, id.clone())).collect::<Vec<_>>()
     }) {
         calls.extend(found);
     }
@@ -578,5 +605,21 @@ fn session(projects: &Path, f: &Seen, live: &HashMap<String, Live>) -> SessionIn
             call: Some(m.call.clone()).filter(|c| !c.is_empty()),
         }),
         ..SessionInfo::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::which;
+
+    #[test]
+    fn found_across_the_pieces() {
+        let text = b"..one....two...three";
+        let wanted: Vec<(usize, &[u8])> = vec![(1, b"one"), (2, b"two"), (3, b"three"), (4, b"four"), (5, b"onetwo")];
+        for piece in 1..25 {
+            let mut found = which(&text[..], wanted.clone(), piece);
+            found.sort_unstable();
+            assert_eq!(found, [1, 2, 3], "{piece}");
+        }
     }
 }

@@ -696,6 +696,8 @@ const ATTACHED: &[(&str, &str)] = &[
     ("mcp_instructions_delta", "MCP instructions"),
     ("model", "model"),
     ("nested_memory", "instructions"),
+    ("output_style", "output style"),
+    ("output_style_instructions", "output style"),
     ("plan_mode", "plan mode"),
     ("plan_mode_exit", "plan mode"),
     ("poll_events", "events"),
@@ -718,6 +720,7 @@ const ATTACHED: &[(&str, &str)] = &[
     ("total_tokens_reminder", "tokens"),
     ("ultra_effort_enter", "effort"),
     ("ultra_effort_exit", "effort"),
+    ("unknown_command_fallback", "unknown command"),
     ("workflow_keyword_request", "workflow"),
 ];
 
@@ -765,7 +768,10 @@ fn attached_text(v: &Value, a: &Value) -> String {
         }
     }
     if out.iter().all(|t| t.is_empty()) {
-        out = ["content", "text", "snippet", "stdout", "stderr", "date", "reason"].iter().map(|k| s(a, k)).collect();
+        out = ["content", "text", "snippet", "stdout", "stderr", "date", "reason", "style"]
+            .iter()
+            .map(|k| s(a, k))
+            .collect();
         out.extend(list(a, "content").iter().filter_map(Value::as_str));
         out.dedup();
     }
