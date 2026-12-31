@@ -216,6 +216,7 @@ fn database_rows_say_what_the_readers_find() {
     let dir = tempfile::tempdir().unwrap();
     python("machine.py", &[&seed(), "12", "clean"], dir.path());
     let mut seen = std::collections::BTreeMap::new();
+    let mut pages = 0;
     let mut folders = vec![dir.path().to_owned()];
     while let Some(folder) = folders.pop() {
         for e in std::fs::read_dir(folder).unwrap() {
@@ -234,12 +235,21 @@ fn database_rows_say_what_the_readers_find() {
                     events.extend(said.into_iter().map(|e| (r.format, e)));
                 };
                 harness.rows(&path, &s.id, &mut add).unwrap();
+                // read by their keys, the rows are the same
+                if let Some(p) = sqlite::Paged::open(harness, &path, &s.id).unwrap() {
+                    let mut whole = vec![];
+                    harness.rows(&path, &s.id, |r| whole.push(r)).unwrap();
+                    let paged: Vec<_> = (0..p.keys.len()).filter_map(|n| p.get(n).unwrap()).collect();
+                    assert_eq!(paged, whole, "{} {}", path.display(), s.id);
+                    pages += usize::from(!whole.is_empty());
+                }
                 let (ours, theirs) = (of_events(&events), of_messages(&msgs));
                 assert_eq!(ours, theirs, "{} {}", path.display(), s.id);
                 *seen.entry(harness.name()).or_insert(0) += 1;
             }
         }
     }
+    assert!(pages > 15, "{pages}");
     assert!(seen.len() == 5 && seen.values().all(|n| *n > 5), "{seen:?}");
 }
 

@@ -40,6 +40,14 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// Whether another program has the database locked.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        matches!(self, Error::Db(e) if matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)))
+    }
+}
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Error::Db(e)
@@ -77,10 +85,15 @@ fn uri(path: &Path, how: &str) -> String {
 
 /// Open a database to read it, and never to change it.
 pub fn open(path: &Path) -> Result<Connection> {
+    open_within(path, Duration::from_secs(5))
+}
+
+/// The same, waiting no longer than this for one that is locked.
+fn open_within(path: &Path, wait: Duration) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let read = |how: &str| -> rusqlite::Result<Connection> {
         let db = Connection::open_with_flags(uri(path, how), flags)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(wait)?;
         db.query_row("select count(*) from sqlite_master", [], |_| Ok(()))?;
         Ok(db)
     };
@@ -1386,15 +1399,7 @@ impl Harness {
                 let newer = "select 1 from session_v2 where id=?";
                 if t.contains("session_v2") && db.query_row(newer, [id], |_| Ok(())).optional()?.is_some() {
                     // an assistant's blocks are in the row, or in a table of their own
-                    let parts = if t.contains("session_part") {
-                        "case when m.type = 'assistant' and not json_valid(m.data) then m.data
-                              when m.type = 'assistant' and coalesce(json_array_length(m.data, '$.content'), 0) = 0
-                              then json_set(m.data, '$.content', json((select json_group_array(json(p.data))
-                                   from (select data from session_part where message_id = m.id order by ordinal) p)))
-                              else m.data end"
-                    } else {
-                        "m.data"
-                    };
+                    let parts = if t.contains("session_part") { WITH_PARTS } else { "m.data" };
                     let sql =
                         format!("select m.type, {parts} from session_message m where m.session_id=? order by m.seq");
                     all(Format::OpenCode, &sql)
@@ -1408,9 +1413,7 @@ impl Harness {
             }
             Harness::Goose => all(
                 Format::Goose,
-                "select case when json_valid(metadata_json) and json_extract(metadata_json, '$.agentVisible') = 0
-                 then 'hidden ' else '' end || role, content_json
-                 from messages where session_id=? order by created_timestamp, id",
+                &format!("select {GOOSE_ROW} from messages where session_id=? order by created_timestamp, id"),
             ),
             Harness::Cursor => {
                 let chat = cursor_value(&db, &format!("composerData:{id}"))?;
@@ -1445,6 +1448,115 @@ impl Harness {
                 Ok(())
             }
         }
+    }
+}
+
+/// A message of OpenCode 2.x with its blocks, which may be in a table of their own.
+const WITH_PARTS: &str = "case when m.type = 'assistant' and not json_valid(m.data) then m.data
+    when m.type = 'assistant' and coalesce(json_array_length(m.data, '$.content'), 0) = 0
+    then json_set(m.data, '$.content', json((select json_group_array(json(p.data))
+         from (select data from session_part where message_id = m.id order by ordinal) p)))
+    else m.data end";
+const GOOSE_ROW: &str = "case when json_valid(metadata_json) and json_extract(metadata_json, '$.agentVisible') = 0
+    then 'hidden ' else '' end || role, content_json";
+
+/// A row of a session that is still in its database: its key, how big it is, and when it was last changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key(rusqlite::types::Value, i64, rusqlite::types::Value);
+
+/// A session in a database, read one row at a time. Only the keys of its rows are kept.
+pub struct Paged {
+    db: Connection,
+    id: String,
+    format: Format,
+    /// What lists the keys. None when they are in the session's own row.
+    list: Option<String>,
+    get: String,
+    pub keys: Vec<Key>,
+}
+
+impl Paged {
+    /// None when a session of this kind is read whole.
+    pub fn open(harness: Harness, path: &Path, id: &str) -> Result<Option<Paged>> {
+        let db = open_within(path, Duration::from_millis(300))?;
+        let changed = |table: &str| -> Result<&str> {
+            Ok(if has_column(&db, table, "time_updated")? { "time_updated" } else { "rowid" })
+        };
+        let (format, list, get) = match harness {
+            Harness::OpenCode => {
+                let t = tables(&db)?;
+                let newer = "select 1 from session_v2 where id=?";
+                if t.contains("session_v2") && db.query_row(newer, [id], |_| Ok(())).optional()?.is_some() {
+                    let changed = changed("session_message")?;
+                    let (parts, more) = if t.contains("session_part") {
+                        (WITH_PARTS, "(select sum(octet_length(data)) from session_part where message_id = m.id)")
+                    } else {
+                        ("m.data", "0")
+                    };
+                    let list = format!(
+                        "select m.rowid, octet_length(m.data) + coalesce({more}, 0), m.{changed}
+                         from session_message m where m.session_id=? order by m.seq"
+                    );
+                    let get = format!("select m.type, {parts} from session_message m where m.rowid=?");
+                    (Format::OpenCode, Some(list), get)
+                } else {
+                    let changed = changed("part")?;
+                    let list = format!(
+                        "select p.rowid, octet_length(p.data), p.{changed}
+                         from message m join part p on p.message_id = m.id
+                         where m.session_id=? order by m.time_created, m.id, p.id"
+                    );
+                    let get = "select json_extract(m.data, '$.role'), p.data
+                               from part p join message m on m.id = p.message_id where p.rowid=?";
+                    (Format::OpenCodePart, Some(list), get.to_owned())
+                }
+            }
+            Harness::Goose => {
+                let list = "select rowid, octet_length(content_json) + coalesce(octet_length(metadata_json), 0), 0
+                            from messages where session_id=? order by created_timestamp, id";
+                (Format::Goose, Some(list.to_owned()), format!("select {GOOSE_ROW} from messages where rowid=?"))
+            }
+            Harness::Cursor => {
+                (Format::CursorBubble, None, "select '', value from cursorDiskKV where key=?".to_owned())
+            }
+            Harness::CursorCli | Harness::Antigravity => return Ok(None),
+        };
+        let mut paged = Paged { db, id: id.to_owned(), format, list, get, keys: vec![] };
+        let Some(keys) = paged.list()? else { return Ok(None) };
+        paged.keys = keys;
+        Ok(Some(paged))
+    }
+
+    /// The keys of its rows now, in order.
+    pub fn list(&self) -> Result<Option<Vec<Key>>> {
+        if let Some(sql) = &self.list {
+            let mut q = self.db.prepare_cached(sql)?;
+            let key = |r: &Row| Ok(Key(r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?));
+            return Ok(Some(q.query_map([&self.id], key)?.collect::<rusqlite::Result<_>>()?));
+        }
+        let chat = cursor_value(&self.db, &format!("composerData:{}", self.id))?;
+        let heads = items_of(&chat, "fullConversationHeadersOnly")?;
+        if heads.is_empty() {
+            return Ok(None);
+        }
+        let mut q = self.db.prepare_cached("select octet_length(value) from cursorDiskKV where key=?")?;
+        let mut out = Vec::with_capacity(heads.len());
+        for h in heads {
+            let key = format!("bubbleId:{}:{}", self.id, h.at("bubbleId").py_str());
+            if let Some(n) = q.query_row([&key], |r| r.get::<_, Option<i64>>(0)).optional()? {
+                out.push(Key(key.into(), n.unwrap_or(0), rusqlite::types::Value::Null));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// One row. None when it isn't there any more.
+    pub fn get(&self, n: usize) -> Result<Option<DbRow>> {
+        let Some(key) = self.keys.get(n) else { return Ok(None) };
+        let mut q = self.db.prepare_cached(&self.get)?;
+        let row =
+            |r: &Row| Ok(DbRow { format: self.format, role: text(r, 0)?.unwrap_or_default(), data: bytes(r, 1)? });
+        Ok(q.query_row([&key.0], row).optional()?)
     }
 }
 

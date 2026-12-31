@@ -25,6 +25,8 @@ pub struct App {
     pub pane: Pane,
     focus: Focus,
     typing: bool,
+    /// What is being typed to look for in the open session.
+    words: Option<String>,
     help: bool,
     /// Whether what the list shows has been checked, at least the newest of it.
     trusted: bool,
@@ -50,12 +52,14 @@ const ABOVE: usize = 2;
 const BELOW: usize = 1;
 const GAP: usize = 2;
 
-const KEYS: [(&str, &str); 16] = [
+const KEYS: [(&str, &str); 18] = [
     ("up down, j k", "move"),
     ("space, b", "a page on, a page back"),
     ("g, G", "to the start, to the end"),
     ("enter", "list: open the session.  reader: open a call, a result, or more of a text"),
     ("backspace", "reader: fold it again"),
+    ("/", "reader: look for words in the whole session. each text is looked through by itself"),
+    ("n, N", "reader: on to the next place with them, back to the one before"),
     ("[, ]", "reader: back to what you said before this, on to what you said next"),
     ("f", "reader: stay at the end as more is said, or stop"),
     ("tab", "to the list, to the reader"),
@@ -84,6 +88,7 @@ impl App {
             pane: Pane::new(colour),
             focus: Focus::List,
             typing: false,
+            words: None,
             help: false,
             trusted: false,
             checked: false,
@@ -138,6 +143,10 @@ impl App {
             Msg::Input(Event::Paste(s)) if self.typing => {
                 let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
                 self.list.set_filter(format!("{}{s}", self.list.filter));
+            }
+            Msg::Input(Event::Paste(s)) if self.words.is_some() => {
+                let s = s.lines().next().unwrap_or_default();
+                self.words = self.words.take().map(|w| w + s);
             }
             Msg::Input(Event::Resize(columns, rows)) => self.size = (columns.into(), rows.into()),
             Msg::Input(Event::Mouse(m)) => {
@@ -216,6 +225,8 @@ impl App {
             self.help = false;
         } else if self.typing {
             self.type_key(key.code, ctrl);
+        } else if let Some(words) = self.words.take() {
+            self.type_words(words, key.code, ctrl);
         } else if !ctrl {
             self.command(key.code);
         }
@@ -248,6 +259,21 @@ impl App {
         self.list.set_filter(filter);
     }
 
+    fn type_words(&mut self, mut words: String, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Enter => return self.pane.search_for(&words),
+            KeyCode::Esc => return,
+            KeyCode::Backspace if words.is_empty() => return,
+            KeyCode::Char('u') if ctrl => words.clear(),
+            KeyCode::Char(c) if !ctrl => words.push(c),
+            KeyCode::Backspace => {
+                words.pop();
+            }
+            _ => {}
+        }
+        self.words = Some(words);
+    }
+
     fn command(&mut self, code: KeyCode) {
         let reader = self.focus == Focus::Reader;
         match code {
@@ -258,11 +284,13 @@ impl App {
                     self.enter();
                 }
             }
+            KeyCode::Esc if reader && self.pane.searches() => self.pane.stop_search(),
             KeyCode::Char('q') | KeyCode::Esc if reader => self.focus = Focus::List,
             KeyCode::Char('q') => self.ended = true,
             KeyCode::Esc => self.list.set_filter(String::new()),
             KeyCode::Char('/') if !reader => self.typing = true,
-            KeyCode::Char('/' | 'n' | 'N') if reader => self.not_yet("Searching in a session"),
+            KeyCode::Char('/') if reader => self.words = Some(String::new()),
+            KeyCode::Char(c @ ('n' | 'N')) if reader => self.pane.next_hit(c == 'n'),
             KeyCode::Char('f') => self.pane.follow(),
             KeyCode::Char('c') => self.not_yet("The cleaned view"),
             KeyCode::Char(c @ ('[' | ']')) => self.pane.mine(c == ']'),
@@ -371,6 +399,12 @@ impl App {
     }
 
     fn footer(&self) -> Text {
+        if let Some(words) = &self.words {
+            let mut t = Text::of(Style::DIM, " look for: ");
+            t.add(Style::ACCENT, words).add(Style::ACCENT, "_");
+            t.add(Style::DIM, "   enter looks, esc doesn't. a capital letter makes capitals matter");
+            return t;
+        }
         if let Some(note) = self.note.as_ref().or(self.pane.said.as_ref()) {
             return Text::of(Style::PLAIN, &format!(" {note}"));
         }
@@ -381,6 +415,12 @@ impl App {
             Focus::Reader => " enter opens a line   g G ends   ? keys   q back",
         };
         let mut t = Text::of(Style::DIM, keys);
+        if let Some((words, at, all, more)) = self.pane.found().filter(|_| self.focus == Focus::Reader && !self.help) {
+            t = Text::of(Style::DIM, " /");
+            t.add(Style::ACCENT, words);
+            t.add(Style::DIM, &format!("   {} of {}", commas(at as u64), commas(all as u64)));
+            t.add(Style::DIM, if more { ", counting" } else { "" }).add(Style::DIM, "   n N next, back   esc ends it");
+        }
         let reader_shown = self.wide() || self.focus == Focus::Reader;
         if let Some(p) = self.pane.percent().filter(|_| reader_shown && !self.help) {
             t.add(Style::DIM, &format!("   {p}%"));

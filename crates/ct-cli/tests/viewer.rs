@@ -558,3 +558,97 @@ fn far_apart() {
     v.keys("qq");
     v.ends();
 }
+
+/// Words are found wherever they are: far away, in a result that is folded under its call, and far into a long text.
+#[test]
+fn looking_for_words() {
+    let home = tempfile::tempdir().unwrap();
+    let call =
+        assistant("{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"cat notes\"}}");
+    let filler = |from: usize| -> String {
+        (from..from + 4000)
+            .map(|n| assistant(&format!("{{\"type\":\"text\",\"text\":\"filler {n}. {}\"}}", "x".repeat(300))))
+            .collect()
+    };
+    let long = "some words that go on\n".repeat(20_000) + "the Marmot \"sleeps\" here";
+    let text = user(&"a question to begin with ".repeat(12), "/w/x")
+        + &call
+        + &result("t1", "one\ntwo\nthe marmot \"sleeps\" there\nfour", false)
+        + &filler(0)
+        + &user(&long, "/w/x")
+        + &filler(4000)
+        + &user("that is all", "/w/x");
+    put(home.path(), "a.jsonl", &text, 0);
+    let mut v = Viewer::start(home.path(), 120, 30);
+    v.has("that is all");
+    v.keys("\r/marmot \"sl");
+    v.has("look for: marmot \"sl_");
+    v.keys("\r");
+    let s = v.until("the last place", |s| s.contains("the Marmot \"sleeps\" here") && s.contains("2 of 2 "));
+    assert!(!s.contains("filler"), "{s}");
+    v.keys("N");
+    let s = v.until("the first place", |s| s.contains("the marmot \"sleeps\" there") && s.contains("1 of 2 "));
+    assert!(s.contains("v Bash  cat notes"), "{s}");
+    v.keys("N");
+    v.has("That is the last place it is in.");
+    v.keys("n");
+    v.until("on again", |s| s.contains("the Marmot \"sleeps\" here") && s.contains("2 of 2 "));
+    append(home.path(), "a.jsonl", &user("another marmot \"slept\"", "/w/x"));
+    v.has("2 of 3 ");
+    v.keys("n");
+    v.until("what came later", |s| s.contains("another marmot") && s.contains("3 of 3 "));
+    v.keys("/Marmot\r");
+    v.until("capitals", |s| s.contains("the Marmot \"sleeps\" here") && s.contains("1 of 1 "));
+    v.keys("/no such words\r");
+    v.has("It isn't in this session.");
+    v.keys("\x1b");
+    v.until("no search", |s| s.contains("enter opens a line"));
+    v.keys("qq");
+    v.ends();
+}
+
+/// A session in a database is live too, also when a row that was there changes.
+#[test]
+fn a_live_database() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "pragma journal_mode=wal;
+         create table session (id text primary key, parent_id text, title text, time_updated integer, directory text);
+         create table message (id text primary key, session_id text, time_created integer, data text);
+         create table part (id text primary key, message_id text, session_id text, time_updated integer, data text);
+         insert into session values ('a', null, 'In a database', 4000000000000, '/w');
+         insert into message values ('m', 'a', 1, '{\"role\":\"assistant\"}');",
+    )
+    .unwrap();
+    let part = |n: usize, text: &str| {
+        let data = format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
+        db.execute("insert or replace into part values (?, 'm', 'a', ?, ?)", (format!("p{n:05}"), n as i64, data))
+            .unwrap();
+    };
+    db.execute_batch("begin").unwrap();
+    for n in 0..5000 {
+        part(n, &format!("part {n}."));
+    }
+    db.execute_batch("commit").unwrap();
+    let mut v = Viewer::start(home.path(), 120, 30);
+    v.has("part 4999.");
+    v.keys("\r");
+    part(5000, "being wri");
+    v.has("being wri");
+    part(5000, "being written, and done");
+    v.has("being written, and done");
+    v.keys("g");
+    v.until("the start", |s| s.contains("part 0.") && !s.contains("part 4999."));
+    part(5001, "and one more");
+    v.until("new", |s| s.contains("1 new below") && s.contains("part 0."));
+    v.keys("/part 2500\r");
+    // from the start there is nothing before it, so it goes on
+    v.until("found", |s| s.contains("part 2500.") && s.contains("1 of 1 "));
+    v.keys("G");
+    v.has("and one more");
+    v.keys("\x1bqq");
+    v.ends();
+}

@@ -11,6 +11,7 @@ pub mod index;
 pub mod keeper;
 pub mod list;
 pub mod pane;
+pub mod search;
 pub mod session;
 pub mod term;
 pub mod text;

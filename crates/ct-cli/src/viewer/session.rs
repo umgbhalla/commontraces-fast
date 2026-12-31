@@ -1,7 +1,8 @@
 //! One open session, read by rows from any place in it. A file is read with pread into buffers of our own, from its
-//! end backwards, and only as much as is asked for. A session that is one JSON document, or is kept in a database,
-//! is read whole.
+//! end backwards, and only as much as is asked for. In a database the keys of its rows are read, and then the rows
+//! that are asked for. A session that is one JSON document is read whole.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 
@@ -10,13 +11,15 @@ use ct_core::view::{Event, Format, Kind};
 use memchr::{memchr, memchr_iter, memrchr};
 
 use super::catalog::Stamp;
+use super::search::Query;
+use super::work::Thing;
 use crate::sqlite;
 
 /// What is read at once.
 const CHUNK: u64 = 256 * 1024;
 const BIG_CHUNK: u64 = 1024 * 1024;
 /// The most of one row that is read. The rest of a longer one isn't shown.
-const LONGEST_ROW: u64 = 64 * 1024 * 1024;
+pub(super) const LONGEST_ROW: u64 = 64 * 1024 * 1024;
 /// How much of each text is read at first.
 pub const FIRST: usize = 16 * 1024;
 /// How many things to show are read in one go, and how many rows are looked through for them.
@@ -51,7 +54,8 @@ pub struct Window {
 
 enum Body {
     File { file: File, format: Format },
-    Rows(Vec<(Format, String, Vec<u8>)>),
+    Rows(Vec<sqlite::DbRow>),
+    Paged(Box<sqlite::Paged>),
 }
 
 pub struct Session {
@@ -63,6 +67,9 @@ pub struct Session {
     name: String,
     /// The database and its log as they were when it was read.
     database: Option<(Option<Stamp>, Option<Stamp>)>,
+    /// Whether the database was written to just now. What was written may not be visible yet: its log is written
+    /// first.
+    pub unsettled: bool,
     /// A hash of the bytes before size: when they change, the file isn't the one that was read.
     before: u64,
     /// Whether enough lines were there to know the format for good.
@@ -82,6 +89,10 @@ pub enum News {
     },
     /// The end has no line end, and nothing has been written for a while.
     Loose(Row),
+    /// Rows that were there have changed, and there may be more: how many things those show. Only in a database.
+    Changed {
+        things: usize,
+    },
     /// It isn't the session that was read any more: it was cut, replaced or rewritten.
     Other,
     /// There is no such file just now.
@@ -119,7 +130,7 @@ pub(super) fn read(file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8>
 }
 
 /// The start of the line that holds the byte before at.
-fn line_start(file: &File, at: u64) -> std::io::Result<u64> {
+pub(super) fn line_start(file: &File, at: u64) -> std::io::Result<u64> {
     let mut hi = at.saturating_sub(1); // its own line end doesn't count
     while hi > 0 {
         let lo = hi.saturating_sub(BIG_CHUNK);
@@ -132,7 +143,7 @@ fn line_start(file: &File, at: u64) -> std::io::Result<u64> {
 }
 
 /// Where the line that starts at at ends, after its line end.
-fn line_end(file: &File, at: u64, size: u64) -> std::io::Result<u64> {
+pub(super) fn line_end(file: &File, at: u64, size: u64) -> std::io::Result<u64> {
     let mut lo = at;
     while lo < size {
         let b = read(file, lo, (lo + BIG_CHUNK).min(size))?;
@@ -169,6 +180,12 @@ fn database_state(path: &str) -> (Option<Stamp>, Option<Stamp>) {
     (of(path), of(&format!("{path}-wal")))
 }
 
+/// Whether a database was written to so short a time ago that a reader may not see all of it.
+fn is_new(now: &(Option<Stamp>, Option<Stamp>)) -> bool {
+    let last = [now.0, now.1].into_iter().flatten().map(|s| s.mtime).max();
+    last.is_some_and(|at| since(at) < 250_000_000)
+}
+
 fn row(format: Format, role: &str, bytes: &[u8], start: u64, end: u64, most: usize) -> Row {
     let events = format.events(bytes, role, most);
     let json = Raw::of(bytes).is_none_or(|r| r.is_dict() || r.is_list());
@@ -189,9 +206,20 @@ impl Session {
         if sqlite::is_database(at) {
             let harness = sqlite::Harness::of(at).ok_or("It is a database, and not one ct knows")?;
             let database = Some(database_state(path));
-            let mut rows = Vec::new();
-            harness.rows(at, id, |r| rows.push((r.format, r.role, r.data))).map_err(|e| words(&e))?;
-            return Ok(Session { database, ..Session::new(name, Body::Rows(rows), 0, None) });
+            let paged = match sqlite::Paged::open(harness, at, id) {
+                Err(e) if e.is_busy() => return Err(words(&e)),
+                p => p.ok().flatten(),
+            };
+            let body = if let Some(p) = paged {
+                Body::Paged(p.into())
+            } else {
+                // of a kind that is read whole, or laid out in a way that has no keys
+                let mut rows = Vec::new();
+                harness.rows(at, id, |r| rows.push(r)).map_err(|e| words(&e))?;
+                Body::Rows(rows)
+            };
+            let unsettled = database.as_ref().is_some_and(is_new);
+            return Ok(Session { database, unsettled, ..Session::new(name, body, 0, None) });
         }
         let file = File::open(at).map_err(|e| words(&e))?;
         let stamp = Stamp::of(&file.metadata().map_err(|e| words(&e))?);
@@ -199,8 +227,22 @@ impl Session {
     }
 
     fn new(name: &str, body: Body, size: u64, stamp: Option<Stamp>) -> Session {
-        let size = if let Body::Rows(rows) = &body { rows.len() as u64 } else { size };
-        Session { body, size, stamp, name: name.into(), database: None, before: 0, settled: true, loose: 0 }
+        let size = match &body {
+            Body::Rows(rows) => rows.len() as u64,
+            Body::Paged(p) => p.keys.len() as u64,
+            Body::File { .. } => size,
+        };
+        Session {
+            body,
+            size,
+            stamp,
+            name: name.into(),
+            database: None,
+            unsettled: false,
+            before: 0,
+            settled: true,
+            loose: 0,
+        }
     }
 
     fn of_file(name: &str, file: File, stamp: Stamp) -> std::io::Result<Session> {
@@ -215,7 +257,9 @@ impl Session {
         if document && len <= 4 * LONGEST_ROW {
             let all = read(&file, 0, len)?;
             if let Some((format, places)) = Some(&all).filter(|all| whole(all)).and_then(|a| Format::of_document(a)) {
-                let rows: Vec<_> = places.into_iter().map(|p| (format, String::new(), all[p].to_vec())).collect();
+                let row =
+                    |p: std::ops::Range<usize>| sqlite::DbRow { format, role: String::new(), data: all[p].to_vec() };
+                let rows = places.into_iter().map(row).collect();
                 return Ok(Session::new(name, Body::Rows(rows), 0, Some(stamp)));
             }
         }
@@ -240,10 +284,15 @@ impl Session {
     /// The rows from at on, if at is still where a row starts.
     pub fn again(&self, at: u64) -> std::io::Result<Option<Window>> {
         let starts = match &self.body {
-            Body::Rows(_) => at < self.size,
+            Body::Rows(_) | Body::Paged(_) => at < self.size,
             Body::File { file, .. } => at < self.size && (at == 0 || read(file, at - 1, at)? == b"\n"),
         };
         if starts { self.after(at).map(Some) } else { Ok(None) }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// The file, for reading all of it elsewhere, and what ties a result to its call in it.
@@ -251,8 +300,48 @@ impl Session {
     pub fn file(&self) -> Option<(File, Format)> {
         match &self.body {
             Body::File { file, format } => Some((file.try_clone().ok()?, *format)),
-            Body::Rows(_) => None,
+            Body::Rows(_) | Body::Paged(_) => None,
         }
+    }
+
+    /// A row by its number, where rows have numbers, as it is stored.
+    fn stored(&self, n: u64) -> std::io::Result<Option<Cow<'_, sqlite::DbRow>>> {
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        match &self.body {
+            Body::Rows(rows) => Ok(rows.get(n).map(Cow::Borrowed)),
+            Body::Paged(p) => Ok(p.get(n).map_err(std::io::Error::other)?.map(Cow::Owned)),
+            Body::File { .. } => Ok(None),
+        }
+    }
+
+    fn numbered(&self, n: u64, most: usize) -> std::io::Result<Row> {
+        let missing = Row { start: n, end: n + 1, ..Row::default() };
+        Ok(self.stored(n)?.map_or(missing, |r| row(r.format, &r.role, &r.data, n, n + 1, most)))
+    }
+
+    /// What a query is found in, among the rows from one to another, the last ones first. Only where rows have
+    /// numbers: a file is searched as a whole.
+    pub fn search_rows(
+        &self,
+        rows: std::ops::Range<u64>,
+        q: &Query,
+        stop: &impl Fn() -> bool,
+        mut give: impl FnMut(Vec<Thing>, u64),
+    ) -> std::io::Result<()> {
+        const SOME: u64 = 64;
+        let mut hi = rows.end;
+        while hi > rows.start && !stop() {
+            let lo = hi.saturating_sub(SOME).max(rows.start);
+            let mut hits = vec![];
+            for n in lo..hi {
+                if let Some(r) = self.stored(n)?.filter(|r| q.may_be_in(&r.data)) {
+                    q.in_row(r.format, &r.role, &r.data, n, &mut hits);
+                }
+            }
+            hi = lo;
+            give(hits, hi - rows.start);
+        }
+        Ok(())
     }
 
     /// The result of a call that starts at from, among rows that start at these places, or in any that a database
@@ -260,13 +349,13 @@ impl Session {
     pub fn result(&self, call: &str, from: u64, places: &[u64]) -> std::io::Result<Option<(u64, Event)>> {
         let is_it = |e: &Event| e.kind == Kind::Result && e.call == call;
         match &self.body {
-            Body::Rows(rows) => {
+            Body::Rows(_) | Body::Paged(_) => {
                 let find = memchr::memmem::Finder::new(call);
-                for (i, (_, _, data)) in rows.iter().enumerate().skip(usize::try_from(from).unwrap_or(0)) {
-                    if find.find(data).is_some()
-                        && let Some(e) = numbered(rows, i as u64, FIRST).events.into_iter().find(is_it)
+                for i in from..self.size {
+                    if let Some(r) = self.stored(i)?.filter(|r| find.find(&r.data).is_some())
+                        && let Some(e) = r.format.events(&r.data, &r.role, FIRST).into_iter().find(is_it)
                     {
-                        return Ok(Some((i as u64, e)));
+                        return Ok(Some((i, e)));
                     }
                 }
             }
@@ -290,10 +379,10 @@ impl Session {
         let mut at = at;
         while !stop() && if down { at < self.size } else { at > 0 } {
             let start = match &self.body {
-                Body::Rows(rows) => {
+                Body::Rows(_) | Body::Paged(_) => {
                     at = if down { at + 1 } else { at - 1 };
                     let i = if down { at - 1 } else { at };
-                    hit(&numbered(rows, i, 200)).then_some(i)
+                    hit(&self.numbered(i, 200)?).then_some(i)
                 }
                 Body::File { file, format } => {
                     // whole lines, from a chunk's or one long one's
@@ -329,21 +418,46 @@ impl Session {
         if let Some(before) = &self.database {
             let path = sqlite::split_ref(&self.name).0;
             let now = database_state(path);
-            if now == *before {
+            if now == *before && !self.unsettled {
                 return Ok(News::Nothing);
             }
+            if now.0.is_none() {
+                return Ok(News::Gone);
+            }
+            self.unsettled = is_new(&now);
+            let file = |s: &Option<Stamp>| s.map(|s| (s.dev, s.ino));
+            let same_file = file(&now.0) == file(&before.0);
             // one that is busy is read the next time
+            if let Body::Paged(p) = &mut self.body
+                && same_file
+            {
+                let Ok(Some(keys)) = p.list() else { return Ok(News::Nothing) };
+                self.database = Some(now);
+                let old = std::mem::replace(&mut p.keys, keys);
+                if old == p.keys {
+                    return Ok(News::Nothing);
+                }
+                let grown = p.keys.starts_with(&old);
+                self.size = p.keys.len() as u64;
+                let mut things = 0;
+                for n in old.len() as u64..self.size {
+                    things += shown(&self.numbered(n, 1)?);
+                }
+                return Ok(if grown { News::Grown { starts: vec![], things } } else { News::Changed { things } });
+            }
             let Ok(new) = Session::open(&self.name) else { return Ok(News::Nothing) };
-            let (Body::Rows(old), Body::Rows(rows)) = (&self.body, &new.body) else { return Ok(News::Other) };
-            let news = if rows == old {
-                News::Nothing
-            } else if rows.starts_with(old) {
-                let things = (old.len()..rows.len()).map(|i| shown(&numbered(rows, i as u64, 1))).sum();
-                News::Grown { starts: vec![], things }
-            } else {
-                News::Other
+            let news = match (&self.body, &new.body) {
+                (Body::Rows(old), Body::Rows(rows)) if rows == old => News::Nothing,
+                (Body::Rows(old), Body::Rows(rows)) if rows.starts_with(old) => {
+                    let mut things = 0;
+                    for n in self.size..new.size {
+                        things += shown(&new.numbered(n, 1)?);
+                    }
+                    News::Grown { starts: vec![], things }
+                }
+                _ => News::Other,
             };
-            *self = new;
+            *self = Session { unsettled: self.unsettled, ..new };
             return Ok(news);
         }
         let at_path = std::fs::metadata(&self.name).ok().map(|m| Stamp::of(&m));
@@ -431,7 +545,7 @@ impl Session {
     #[must_use]
     pub fn pairs(&self) -> bool {
         match &self.body {
-            Body::Rows(_) => true,
+            Body::Rows(_) | Body::Paged(_) => true,
             Body::File { format, .. } => super::index::key_of(*format).is_some(),
         }
     }
@@ -453,10 +567,10 @@ impl Session {
         let mut w = Window { rows: vec![], start: at, end: at };
         let mut things = 0;
         match &self.body {
-            Body::Rows(rows) => {
+            Body::Rows(_) | Body::Paged(_) => {
                 while w.start > 0 && things < ENOUGH && w.rows.len() < MOST_ROWS {
                     w.start -= 1;
-                    w.rows.push(numbered(rows, w.start, FIRST));
+                    w.rows.push(self.numbered(w.start, FIRST)?);
                     things += w.rows.last().map_or(0, shown);
                 }
             }
@@ -496,9 +610,9 @@ impl Session {
         let mut w = Window { rows: vec![], start: at, end: at };
         let mut things = 0;
         match &self.body {
-            Body::Rows(rows) => {
+            Body::Rows(_) | Body::Paged(_) => {
                 while w.end < self.size && things < ENOUGH && w.rows.len() < MOST_ROWS {
-                    w.rows.push(numbered(rows, w.end, FIRST));
+                    w.rows.push(self.numbered(w.end, FIRST)?);
                     things += w.rows.last().map_or(0, shown);
                     w.end += 1;
                 }
@@ -529,18 +643,13 @@ impl Session {
     /// One row again, with more of its text.
     pub fn row(&self, start: u64, end: u64, most: usize) -> std::io::Result<Row> {
         Ok(match &self.body {
-            Body::Rows(rows) => numbered(rows, start, most),
+            Body::Rows(_) | Body::Paged(_) => self.numbered(start, most)?,
             Body::File { file, format } => {
                 let b = read(file, start, end.min(start + LONGEST_ROW))?;
                 row(*format, "", &b, start, end, most)
             }
         })
     }
-}
-
-fn numbered(rows: &[(Format, String, Vec<u8>)], n: u64, most: usize) -> Row {
-    let Some((format, role, data)) = usize::try_from(n).ok().and_then(|i| rows.get(i)) else { return Row::default() };
-    row(*format, role, data, n, n + 1, most)
 }
 
 /// Whether text is one whole JSON value.
@@ -850,5 +959,44 @@ mod tests {
         }
         assert_eq!(found, said);
         assert!(s.mine(0, true, || true).unwrap().is_none());
+    }
+
+    #[test]
+    fn follows_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "pragma journal_mode=wal;
+             create table session (id text primary key, parent_id text, title text, time_updated integer, directory text);
+             create table message (id text primary key, session_id text, time_created integer, data text);
+             create table part (id text primary key, message_id text, session_id text, time_updated integer, data text);
+             insert into session values ('a', null, 'x', 1, '/w'), ('b', null, 'y', 1, '/w');
+             insert into message values ('m', 'a', 1, '{\"role\":\"user\"}'), ('n', 'b', 1, '{\"role\":\"user\"}');",
+        )
+        .unwrap();
+        let part = |id: &str, of: &str, at: i64, text: &str| {
+            let data = format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
+            db.execute("insert or replace into part values (?, ?, '', ?, ?)", (id, of, at, data)).unwrap();
+        };
+        part("p1", "m", 1, "one");
+        part("p2", "m", 1, "two");
+        let mut s = Session::open(&format!("{}#a", path.display())).unwrap();
+        let said = |s: &Session| -> Vec<String> {
+            s.tail().unwrap().rows.iter().flat_map(|r| r.events.iter().map(|e| e.text.clone())).collect()
+        };
+        assert_eq!((said(&s), s.follow().unwrap()), (vec!["one".to_owned(), "two".into()], News::Nothing));
+        part("p3", "m", 2, "three");
+        assert_eq!(s.follow().unwrap(), News::Grown { starts: vec![], things: 1 });
+        // of the same size, but changed later
+        part("p2", "m", 3, "TWO");
+        assert_eq!(s.follow().unwrap(), News::Changed { things: 0 });
+        assert_eq!(said(&s), ["one", "TWO", "three"]);
+        // another session of the database
+        part("q1", "n", 4, "other");
+        assert_eq!(s.follow().unwrap(), News::Nothing);
+        db.execute_batch("pragma wal_checkpoint(truncate); delete from part where id='p1'").unwrap();
+        assert_eq!(s.follow().unwrap(), News::Changed { things: 0 });
+        assert_eq!(said(&s), ["TWO", "three"]);
     }
 }

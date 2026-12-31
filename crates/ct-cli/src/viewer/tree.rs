@@ -364,6 +364,9 @@ impl Tree {
             Ok(all) => {
                 self.skipped.remove(&d.path);
                 self.replace(&d, all, found);
+                // What was written just before may not have been visible: the log is written first. List it again.
+                let last = d.wal.map_or(d.stamp.mtime, |w| w.0.max(d.stamp.mtime));
+                let d = if last.saturating_add(SOON) >= now() { Database { stamp: Stamp::default(), ..d } } else { d };
                 self.databases.insert(Arc::clone(&d.path), d);
             }
             Err(e) => {

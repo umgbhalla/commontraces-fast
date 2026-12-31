@@ -12,6 +12,7 @@ use ct_sys::{Matters, matters};
 use super::catalog::{Catalog, Stamp};
 use super::index::{self, Hints, Index};
 use super::keeper::Note;
+use super::search::Query;
 use super::session::{Label, News, Row, Session, Window, label};
 use super::tree::{Change, Want};
 
@@ -61,6 +62,12 @@ pub enum Ask {
         turn: u64,
         calls: Vec<(Thing, String)>,
     },
+    /// Look for this in the whole session, or stop looking. Each search has a number.
+    Search {
+        turn: u64,
+        search: u64,
+        query: Option<Arc<Query>>,
+    },
     /// Sessions that may be opened next. They are read when there is nothing else to do.
     Near(Vec<Arc<str>>),
     /// Something may have happened to the open session's file.
@@ -102,6 +109,17 @@ pub enum Answer {
     /// It was cut, replaced or rewritten. This is how big it is now.
     Other {
         size: u64,
+    },
+    /// Rows that were there have changed, in a database, and there may be more.
+    Changed {
+        size: u64,
+        things: usize,
+    },
+    /// Where a search found something, and how much is left to look through. None for rows that came later.
+    Hits {
+        search: u64,
+        hits: Vec<Thing>,
+        left: Option<u64>,
     },
     /// Whether its file is gone.
     Gone(bool),
@@ -181,13 +199,18 @@ pub fn reader(to: Sender<Msg>) -> Asker {
 
 /// The open session is looked at this often, whatever is heard of its file.
 const BACKSTOP: Duration = Duration::from_secs(1);
+/// A database that was just written to is looked at again this soon.
+const SOON: Duration = Duration::from_millis(10);
 /// A session is indexed when it has been open for this long. One that is only passed by isn't.
 const SETTLED: Duration = Duration::from_millis(100);
+/// While a search goes on, what it finds is given this often.
+const SAY_HITS: Duration = Duration::from_millis(16);
 
 fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
     matters(Matters::Now);
     let mut open = Reader { wanted: Arc::clone(&me.wanted), ..Reader::default() };
     let (mut next, mut look_at) = (None, Instant::now() + BACKSTOP);
+    let mut rest_until = Instant::now();
     let say = |answers: Vec<(u64, Answer)>| answers.into_iter().all(|(t, a)| to.send(Msg::Read(t, a)).is_ok());
     loop {
         let until = open.index_at.map_or(look_at, |at| at.min(look_at));
@@ -212,6 +235,10 @@ fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
                     continue;
                 }
                 Ask::Look => continue,
+                Ask::Search { turn, search, query } => {
+                    open.search(turn, search, query, to);
+                    continue;
+                }
                 Ask::Indexed(which, index) => open.indexed(which, index),
                 a => open.answer(a).into_iter().collect(),
             };
@@ -219,11 +246,18 @@ fn read(asked: &Receiver<Ask>, me: &Asker, to: &Sender<Msg>) {
                 return;
             }
         }
-        if look {
-            look_at = Instant::now() + BACKSTOP;
-            if !say(open.look().into_iter().collect()) {
+        if look && Instant::now() < rest_until {
+            // a database that is written to all the time is looked at only so often
+            look_at = look_at.min(rest_until);
+        } else if look {
+            let began = Instant::now();
+            let answers: Vec<_> = open.look().into_iter().chain(std::mem::take(&mut open.more)).collect();
+            if !say(answers) {
                 return;
             }
+            rest_until = Instant::now() + 4 * began.elapsed();
+            let soon = open.session.as_ref().is_some_and(|(_, s)| s.unsettled);
+            look_at = if soon { rest_until.max(Instant::now() + SOON) } else { Instant::now() + BACKSTOP };
         }
         if open.index_at.is_some_and(|at| at <= Instant::now()) {
             open.start_index(me);
@@ -260,6 +294,11 @@ pub struct Reader {
     index_at: Option<Instant>,
     /// Calls whose results are wanted when the index is there.
     pending: Vec<(Thing, String)>,
+    /// What is looked for, and the number of the search. The number is shared with the threads that look.
+    query: Option<Arc<Query>>,
+    search: Arc<AtomicU64>,
+    /// Answers that go after the one that is given.
+    more: Vec<(u64, Answer)>,
     wanted: Arc<AtomicU64>,
 }
 
@@ -301,6 +340,7 @@ impl Reader {
         self.which.fetch_add(1, Ordering::Relaxed);
         (self.hints, self.gone) = (None, false);
         self.pending.clear();
+        self.query = None;
         let file = self.session.as_ref().is_some_and(|(_, s)| s.stamp.is_some() && !s.is_document());
         self.index_at = file.then(|| Instant::now() + SETTLED);
     }
@@ -332,7 +372,7 @@ impl Reader {
         let turn = match ask {
             Ask::Open { turn, name } => return Some((turn, self.open(turn, name))),
             Ask::Look => return self.look(),
-            Ask::Near(_) | Ask::Indexed(..) => return None,
+            Ask::Near(_) | Ask::Indexed(..) | Ask::Search { .. } => return None,
             Ask::Head { turn }
             | Ask::Tail { turn }
             | Ask::Before { turn, .. }
@@ -410,8 +450,20 @@ impl Reader {
                 {
                     h.add(more.hints);
                 }
+                if let Some(q) = &self.query {
+                    let mut hits = vec![];
+                    let found = match s.file() {
+                        Some((f, format)) => q.in_file(&f, format, before..size, &|| false, |h, _| hits.extend(h)),
+                        None => s.search_rows(before..size, q, &|| false, |h, _| hits.extend(h)),
+                    };
+                    if found.is_ok() && !hits.is_empty() {
+                        let search = self.search.load(Ordering::Relaxed);
+                        self.more.push((turn, Answer::Hits { search, hits, left: None }));
+                    }
+                }
                 Answer::Grown { size, starts, things }
             }
+            News::Changed { things } => Answer::Changed { size: s.size, things },
             News::Other => {
                 if !s.renew().ok()? {
                     return None;
@@ -425,6 +477,41 @@ impl Reader {
             self.gone = gone;
         }
         Some((turn, answer))
+    }
+
+    /// Look for something in all of the session, on threads of its own.
+    fn search(&mut self, turn: u64, search: u64, query: Option<Arc<Query>>, to: &Sender<Msg>) {
+        self.search.store(search, Ordering::Relaxed);
+        self.query.clone_from(&query);
+        let Some((q, (_, s))) = query.zip(self.session.as_ref().filter(|s| s.0 == turn)) else { return };
+        let (name, size, file) = (s.name().to_owned(), s.size, s.file());
+        let (which, mine) = (Arc::clone(&self.which), self.which.load(Ordering::Relaxed));
+        let (now, to) = (Arc::clone(&self.search), to.clone());
+        std::thread::spawn(move || {
+            matters(Matters::Later);
+            let stop = || now.load(Ordering::Relaxed) != search || which.load(Ordering::Relaxed) != mine;
+            let (mut found, mut said_at) = (vec![], None::<Instant>);
+            let mut give = |hits: Vec<Thing>, left: u64| {
+                found.extend(hits);
+                let first = said_at.is_none() && !found.is_empty();
+                if first || left == 0 || said_at.is_some_and(|at| at.elapsed() > SAY_HITS) {
+                    said_at = Some(Instant::now());
+                    let hits = std::mem::take(&mut found);
+                    let _ = to.send(Msg::Read(turn, Answer::Hits { search, hits, left: Some(left) }));
+                }
+            };
+            let done = match file {
+                Some((f, format)) => q.in_file(&f, format, 0..size, &stop, &mut give),
+                None => match Session::open(&name) {
+                    Ok(s) => s.search_rows(0..size.min(s.size), &q, &stop, &mut give),
+                    Err(e) => Err(std::io::Error::other(e)),
+                },
+            };
+            // what can't be read has no more hits
+            if done.is_err() || size == 0 {
+                give(vec![], 0);
+            }
+        });
     }
 
     fn start_index(&mut self, me: &Asker) {

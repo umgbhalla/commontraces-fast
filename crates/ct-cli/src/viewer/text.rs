@@ -17,6 +17,8 @@ impl Style {
     pub const DIM: Style = Style(1);
     pub const BOLD: Style = Style(2);
     pub const REVERSE: Style = Style(4);
+    /// What was looked for.
+    pub const FOUND: Style = Style(8);
     /// The person's words, and what is picked.
     pub const ACCENT: Style = Style(1 << 4);
     /// Code and names.
@@ -33,7 +35,7 @@ impl Style {
 
     fn write(self, colour: bool, out: &mut String) {
         out.push_str("\x1b[0");
-        for (flag, code) in [(1, ";2"), (2, ";1"), (4, ";7")] {
+        for (flag, code) in [(1, ";2"), (2, ";1"), (4 | 8, ";7")] {
             if self.0 & flag != 0 {
                 out.push_str(code);
             }
@@ -210,6 +212,47 @@ impl Text {
         self
     }
 
+    /// Mark places in it as found.
+    pub fn mark(&mut self, places: &[Range<usize>]) {
+        if places.is_empty() {
+            return;
+        }
+        let mut runs: Vec<(usize, Style)> = Vec::with_capacity(self.runs.len() + 2 * places.len());
+        let mut places = places.iter().peekable();
+        let mut at = 0;
+        for &(end, style) in &self.runs {
+            while at < end {
+                while places.next_if(|p| p.end <= at).is_some() {}
+                let (next, style) = match places.peek() {
+                    Some(p) if p.start <= at => (p.end.min(end), style.and(Style::FOUND)),
+                    Some(p) => (p.start.min(end), style),
+                    None => (end, style),
+                };
+                match runs.last_mut() {
+                    Some((last, s)) if *s == style => *last = next,
+                    _ => runs.push((next, style)),
+                }
+                at = next;
+            }
+        }
+        self.runs = runs;
+    }
+
+    /// Whether a part of it has something marked.
+    fn has_mark(&self, at: &Range<usize>) -> bool {
+        let mut from = 0;
+        self.runs.iter().any(|&(end, style)| {
+            let start = std::mem::replace(&mut from, end);
+            style.0 & Style::FOUND.0 != 0 && start < at.end && end > at.start
+        })
+    }
+
+    /// Whether anything in it is marked.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.has_mark(&(0..self.s.len()))
+    }
+
     /// Where it breaks into rows of a width: after a space where there is one, else between clusters.
     fn rows(&self, width: usize) -> Vec<Range<usize>> {
         wrap(clusters(&self.s), &self.s, width.max(2))
@@ -221,10 +264,14 @@ impl Text {
         self.encode(0..self.s.len(), column, colour).into()
     }
 
-    /// The bytes for each row of it at a width. An empty line is one empty row.
+    /// The bytes for each row of it at a width, and whether something in the row is marked. An empty line is one
+    /// empty row.
     #[must_use]
-    pub fn wrapped(&self, width: usize, column: usize, colour: bool) -> Vec<Arc<str>> {
-        self.rows(width).into_iter().map(|r| self.encode(r, column, colour).into()).collect()
+    pub fn wrapped(&self, width: usize, column: usize, colour: bool) -> Vec<(Arc<str>, bool)> {
+        self.rows(width)
+            .into_iter()
+            .map(|r| (self.encode(r.clone(), column, colour).into(), self.has_mark(&r)))
+            .collect()
     }
 
     fn encode(&self, at: Range<usize>, column: usize, colour: bool) -> String {

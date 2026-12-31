@@ -1,13 +1,14 @@
 //! The reader: the part of a session that is loaded, laid out in lines, and where in it the screen is.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use ct_core::scan::Raw;
 use ct_core::trace::how_big;
 use ct_core::view::{Event, Kind, main_argument};
 
+use super::search::Query;
 use super::session::{Row, Trouble, by_harness};
 use super::text::{Style, Text, lines};
 use super::work::{Answer, Ask, Far, Thing};
@@ -39,6 +40,8 @@ struct Look {
 struct Line {
     event: usize,
     bytes: Arc<str>,
+    /// What is looked for is in it.
+    found: bool,
 }
 
 struct Entry {
@@ -47,6 +50,19 @@ struct Entry {
     lines: Vec<Line>,
     /// How much of each text has been read.
     most: usize,
+}
+
+/// Something that is looked for in the open session.
+struct Search {
+    words: String,
+    query: Arc<Query>,
+    hits: BTreeSet<Thing>,
+    /// How much hasn't been looked through.
+    left: u64,
+    /// Where to go when it is known: on, or back. The first way is back from where the screen was.
+    want: Option<bool>,
+    /// The hit gone to last, and what shows it.
+    at: Option<(Thing, Thing)>,
 }
 
 /// A place for rows of text on the screen.
@@ -97,6 +113,11 @@ pub struct Pane {
     /// Looking for what the person said, and the keys for more of that pressed since.
     seeking: bool,
     seek_next: VecDeque<bool>,
+    search: Option<Search>,
+    /// The number of the search, so that what an earlier one finds isn't taken for its own.
+    searches: u64,
+    /// The hit to go to, once its row is loaded, and whether that was asked for.
+    goal: Option<(Thing, bool)>,
     /// Said at the bottom until the next key.
     pub said: Option<String>,
     pub asks: Vec<Ask>,
@@ -113,15 +134,16 @@ impl Pane {
 
     /// Show a session from its end.
     pub fn open(&mut self, name: &Arc<str>, agent: &str) {
-        let (area, colour, turn) = (self.area, self.colour, self.turn + 1);
-        *self = Pane { area, colour, turn, name: Some(Arc::clone(name)), agent: agent.into(), ..Pane::default() };
+        let (area, colour, turn, searches) = (self.area, self.colour, self.turn + 1, self.searches);
+        *self =
+            Pane { searches, area, colour, turn, name: Some(Arc::clone(name)), agent: agent.into(), ..Pane::default() };
         (self.loading, self.stick) = (true, true);
         self.asks.push(Ask::Open { turn, name: Arc::clone(name) });
     }
 
     pub fn close(&mut self) {
-        let (area, colour, turn) = (self.area, self.colour, self.turn + 1);
-        *self = Pane { area, colour, turn, ..Pane::default() };
+        let (area, colour, turn, searches) = (self.area, self.colour, self.turn + 1, self.searches);
+        *self = Pane { searches, area, colour, turn, ..Pane::default() };
     }
 
     /// Lay it out for a place on the screen.
@@ -214,6 +236,7 @@ impl Pane {
                             let call = if ci == i { &mut looks } else { &mut out[ci] };
                             let call: &mut Look = &mut call[cn];
                             (call.result, call.far) = (Some((e.row.start, n)), Outcome::Nothing);
+                            call.open |= self.open.contains(&(e.row.start, n));
                         }
                     }
                     Kind::User | Kind::Assistant if !by_harness(ev) => {
@@ -244,6 +267,7 @@ impl Pane {
             width: self.area.width.saturating_sub(GUTTER).max(2),
             colour: self.colour,
             event: 0,
+            query: self.search.as_ref().map(|s| &*s.query),
             out: vec![],
         };
         for (n, (e, look)) in row.events.iter().zip(looks).enumerate() {
@@ -305,6 +329,9 @@ impl Pane {
             Answer::Again { window, size } => {
                 self.entries = window.rows.into_iter().map(entry).collect();
                 (self.start, self.end, self.size, self.stick) = (window.start, window.end, size, false);
+                if self.goal.is_some() {
+                    (self.top, self.picked, anchor) = (0, None, None);
+                }
             }
             Answer::Mine(None) => {
                 self.seeking = false;
@@ -329,6 +356,27 @@ impl Pane {
                 let found = &self.found;
                 self.asked.retain(|t| !matches!(found.get(t), Some(Far::NotYet)));
                 return self.ask();
+            }
+            Answer::Changed { size, things } => {
+                self.found.clear();
+                self.asked.clear();
+                self.new += things;
+                (self.size, self.renewing) = (size, true);
+                (self.waiting_before, self.waiting_after, self.seeking) = (false, false, false);
+                self.seek_next.clear();
+                let turn = self.turn;
+                self.asks.push(match anchor.filter(|_| !self.stick) {
+                    Some((at, _)) => Ask::Again { turn, at },
+                    None => Ask::Tail { turn },
+                });
+                self.search_again();
+                return;
+            }
+            Answer::Hits { search, hits, left } => {
+                if search == self.searches {
+                    self.take_hits(hits, left);
+                }
+                return;
             }
             Answer::Loose(row) => {
                 if row.start != self.end || self.end < self.size {
@@ -358,6 +406,7 @@ impl Pane {
                     Some((at, _)) => Ask::Again { turn, at },
                     None => Ask::Tail { turn },
                 });
+                self.search_again();
                 return;
             }
             Answer::Before(w) => {
@@ -395,6 +444,7 @@ impl Pane {
         self.trim();
         self.lay_out(anchor);
         self.ask();
+        self.reach_goal();
         if was_mine {
             self.seeking = false;
             while !self.seeking
@@ -606,6 +656,150 @@ impl Pane {
         }
     }
 
+    /// Look for words in the whole session, and go to where they are: from here back, or else on.
+    pub fn search_for(&mut self, words: &str) {
+        let Some(query) = Query::new(words).map(Arc::new) else { return self.stop_search() };
+        if self.name.is_none() || self.loading {
+            return;
+        }
+        self.search =
+            Some(Search { words: words.into(), query, hits: BTreeSet::new(), left: 1, want: Some(false), at: None });
+        self.search_again();
+        self.draw_again();
+    }
+
+    pub fn stop_search(&mut self) {
+        if self.search.take().is_some() {
+            self.searches += 1;
+            self.goal = None;
+            self.asks.push(Ask::Search { turn: self.turn, search: self.searches, query: None });
+            self.draw_again();
+        }
+    }
+
+    #[must_use]
+    pub fn searches(&self) -> bool {
+        self.search.is_some()
+    }
+
+    fn search_again(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        self.searches += 1;
+        s.hits.clear();
+        s.left = self.size.max(1);
+        let query = Some(Arc::clone(&s.query));
+        self.asks.push(Ask::Search { turn: self.turn, search: self.searches, query });
+    }
+
+    fn draw_again(&mut self) {
+        for e in &mut self.entries {
+            e.looks.clear();
+        }
+        let anchor = self.anchor();
+        self.lay_out(anchor);
+    }
+
+    fn take_hits(&mut self, hits: Vec<Thing>, left: Option<u64>) {
+        let Some(s) = &mut self.search else { return };
+        s.hits.extend(hits);
+        s.left = left.unwrap_or(s.left);
+        if let Some(on) = s.want {
+            self.go_to_hit(on);
+        }
+    }
+
+    /// To the next place that has what is looked for, or the one before.
+    pub fn next_hit(&mut self, on: bool) {
+        if self.search.is_some() {
+            self.go_to_hit(on);
+        } else {
+            self.said = Some("Nothing is looked for. / looks for something.".into());
+        }
+    }
+
+    fn go_to_hit(&mut self, on: bool) {
+        let picked = self.picked.unwrap_or((self.start, 0));
+        let Some(s) = &mut self.search else { return };
+        let first = s.at.is_none();
+        // from the hit that was gone to last, if that is where the person still is
+        let here = s.at.filter(|(_, shown)| *shown == picked).map(|(hit, _)| hit);
+        let next = match (on, here) {
+            (true, h) => s.hits.range((Bound::Excluded(h.unwrap_or(picked)), Bound::Unbounded)).next(),
+            (false, Some(h)) => s.hits.range(..h).next_back(),
+            // the first one may be right here
+            (false, None) => s.hits.range(..=picked).next_back(),
+        };
+        // the first search goes back, and then on
+        let next = next.or(s.hits.first().filter(|_| first && s.left == 0)).copied();
+        s.want = None;
+        if let Some(hit) = next {
+            self.goal = Some((hit, false));
+            self.reach_goal();
+        } else if s.left > 0 {
+            s.want = Some(on);
+        } else {
+            let what = if s.hits.is_empty() { "It isn't in this session." } else { "That is the last place it is in." };
+            self.said = Some(what.into());
+        }
+    }
+
+    /// Show the hit that is to be gone to, or ask for what that needs.
+    fn reach_goal(&mut self) {
+        let Some((hit, asked)) = self.goal.filter(|_| !self.renewing && !self.loading) else { return };
+        let Ok(i) = self.entries.binary_search_by_key(&hit.0, |e| e.row.start) else {
+            if !asked {
+                self.goal = Some((hit, true));
+                self.stick = false;
+                self.asks.push(Ask::Again { turn: self.turn, at: hit.0 });
+            }
+            return;
+        };
+        if i == 0 && self.start > 0 && self.event(hit).is_some_and(|e| e.kind == Kind::Result) {
+            return self.ask(); // what is before it may have its call, and is on its way
+        }
+        // a result is shown with its call
+        let is_hidden = self.entries[i].looks.get(hit.1).is_some_and(|l| l.hidden);
+        let call = |e: &Entry| Some((e.row.start, e.looks.iter().position(|l| l.result == Some(hit))?));
+        let shown = if is_hidden { self.entries.iter().find_map(call).unwrap_or(hit) } else { hit };
+        self.stick = false;
+        if self.open.insert(shown) {
+            let anchor = self.anchor();
+            self.lay_out(anchor);
+        }
+        let Ok(at) = self.things.binary_search_by_key(&shown, |t| t.0) else {
+            self.goal = None;
+            return;
+        };
+        let lines = self.things[at].1.clone();
+        let found = |line: &usize| {
+            let e = self.offsets.partition_point(|o| o <= line) - 1;
+            self.entries[e].lines[line - self.offsets[e]].found
+        };
+        let line = lines.clone().find(found);
+        if line.is_none() && self.event(hit).is_some_and(|e| e.cut) {
+            // it is further on in the text
+            let e = &mut self.entries[i];
+            e.most = if e.most < MORE { MORE } else { e.most * 4 };
+            self.asks.push(Ask::More { turn: self.turn, start: hit.0, end: e.row.end, most: e.most });
+            return;
+        }
+        self.goal = None;
+        if let Some(s) = &mut self.search {
+            s.at = Some((hit, shown));
+        }
+        self.picked = Some(shown);
+        self.top = line.unwrap_or(lines.start).saturating_sub(self.area.height / 3).min(self.lowest_top());
+        self.scroll(0);
+    }
+
+    /// What is looked for, which of the places it is in is shown, how many there are, and whether there may be more.
+    #[must_use]
+    pub fn found(&self) -> Option<(&str, usize, usize, bool)> {
+        let s = self.search.as_ref()?;
+        let at = s.at.map_or(0, |(hit, _)| s.hits.range(..=hit).count());
+        Some((&s.words, at, s.hits.len(), s.left > 0))
+    }
+
     /// How many rows there are, once that is known.
     #[must_use]
     pub fn count(&self) -> usize {
@@ -642,9 +836,9 @@ impl Pane {
             .filter(|t| self.event(*t).is_some_and(|e| e.cut))
             .map(|t| t.0)
             .collect();
-        let open = self.open.contains(&thing);
+        let open = self.open.contains(&thing) || result.is_some_and(|r| self.open.contains(&r));
         if open && more.is_empty() {
-            self.open.remove(&thing);
+            self.close_thing(thing);
         } else if !message || !more.is_empty() {
             self.open.insert(thing);
         }
@@ -661,10 +855,18 @@ impl Pane {
         self.scroll(0);
     }
 
+    /// Fold a thing, and with a call its result. False when it was folded.
+    fn close_thing(&mut self, thing: Thing) -> bool {
+        let entry = self.entries.binary_search_by_key(&thing.0, |e| e.row.start).ok();
+        let result = entry.and_then(|i| self.entries[i].looks.get(thing.1)?.result);
+        let was_open = result.is_some_and(|r| self.open.remove(&r));
+        self.open.remove(&thing) || was_open
+    }
+
     /// Fold what is picked, however much of it was read.
     pub fn fold(&mut self) {
         if let Some(thing) = self.picked
-            && self.open.remove(&thing)
+            && self.close_thing(thing)
         {
             let anchor = self.anchor();
             self.lay_out(anchor);
@@ -733,11 +935,12 @@ fn row_len(row: &Row) -> usize {
 }
 
 /// The lines of one entry, being made.
-struct Draw {
+struct Draw<'a> {
     column: usize,
     width: usize,
     colour: bool,
     event: usize,
+    query: Option<&'a Query>,
     out: Vec<Line>,
 }
 
@@ -766,9 +969,16 @@ fn took(seconds: f64) -> String {
     }
 }
 
-impl Draw {
-    fn push(&mut self, bytes: Arc<str>) {
-        self.out.push(Line { event: self.event, bytes });
+impl Draw<'_> {
+    fn push(&mut self, bytes: Arc<str>, found: bool) {
+        self.out.push(Line { event: self.event, bytes, found });
+    }
+
+    fn mark(&self, t: &mut Text) {
+        if let Some(q) = self.query {
+            let places = q.places(t.as_str());
+            t.mark(&places);
+        }
     }
 
     /// One row, cut where it is too long.
@@ -777,19 +987,21 @@ impl Draw {
     }
 
     fn text(&mut self, t: Text) {
-        let bytes = t.cut(self.width).line(self.column, self.colour);
-        self.push(bytes);
+        let mut t = t.cut(self.width);
+        self.mark(&mut t);
+        self.push(t.line(self.column, self.colour), t.is_marked());
     }
 
     fn blank(&mut self) {
-        self.push("".into());
+        self.push("".into(), false);
     }
 
     /// Text in as many rows as it takes, each a few columns in.
-    fn wrapped(&mut self, t: &Text, inset: usize) {
+    fn wrapped(&mut self, mut t: Text, inset: usize) {
+        self.mark(&mut t);
         let pad = " ".repeat(inset);
-        for b in t.wrapped(self.width.saturating_sub(inset), self.column + inset, self.colour) {
-            self.push(if inset == 0 { b } else { format!("{pad}{b}").into() });
+        for (b, found) in t.wrapped(self.width.saturating_sub(inset), self.column + inset, self.colour) {
+            self.push(if inset == 0 { b } else { format!("{pad}{b}").into() }, found);
         }
     }
 
@@ -799,7 +1011,7 @@ impl Draw {
             if goes_on {
                 t.add(Style::DIM, " (the line goes on)");
             }
-            self.wrapped(&t, inset);
+            self.wrapped(t, inset);
         }
     }
 
@@ -876,7 +1088,7 @@ impl Draw {
             if goes_on {
                 t.add(Style::DIM, " (the line goes on)");
             }
-            self.wrapped(&t, 0);
+            self.wrapped(t, 0);
         }
     }
 
@@ -930,11 +1142,13 @@ impl Draw {
             // the outcome is at the right edge
             let left = room - used - 2;
             let mut t = t.cut(left);
+            self.mark(&mut t);
+            let found = t.is_marked();
             let gap = " ".repeat(left.saturating_sub(t.width()) + 2);
             t.add(Style::PLAIN, &gap);
             let bytes =
                 format!("{}{}", t.line(self.column, self.colour), how.line(self.column + left + 2, self.colour));
-            self.push(bytes.into());
+            self.push(bytes.into(), found);
         } else {
             self.text(t);
         }
@@ -943,21 +1157,21 @@ impl Draw {
         }
         if let Some((_, old, new)) = changed {
             for l in old {
-                self.wrapped(&Text::of(Style::BAD, &format!("- {l}")), 2);
+                self.wrapped(Text::of(Style::BAD, &format!("- {l}")), 2);
             }
             for l in new {
-                self.wrapped(&Text::of(Style::GOOD, &format!("+ {l}")), 2);
+                self.wrapped(Text::of(Style::GOOD, &format!("+ {l}")), 2);
             }
         } else if let Some(v) = input {
             for (key, v) in v.entries() {
                 let said = if v.is_str() { v.string() } else { String::from_utf8_lossy(v.source()).into_owned() };
                 let mut t = Text::of(Style::DIM, &format!("{key}: "));
                 if said.contains('\n') {
-                    self.wrapped(&t, 2);
+                    self.wrapped(t, 2);
                     self.body(Style::PLAIN, said.trim_end_matches('\n'), 4);
                 } else {
                     t.add(Style::PLAIN, &said);
-                    self.wrapped(&t, 2);
+                    self.wrapped(t, 2);
                 }
             }
         } else {
