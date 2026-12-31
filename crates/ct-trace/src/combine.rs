@@ -185,6 +185,11 @@ pub fn combine(changes: &[&FileChange]) -> Option<FileChange> {
             continue;
         }
         let new_file = c.kind == ChangeKind::Added;
+        if new_file && created {
+            // made again: what it was before is gone
+            hunks.clear();
+            part = None;
+        }
         if let Some(next) = part.as_ref().filter(|_| !new_file).and_then(|p| p.change(c)) {
             part = Some(next);
             continue;
@@ -256,6 +261,8 @@ mod tests {
         assert_eq!((shown(&c).as_str(), c.kind), ("@@ -1 +1 @@\n+x\n+z\n+w\n", ChangeKind::Added));
         let gone = FileChange { kind: ChangeKind::Deleted, ..change("") };
         assert_eq!(combine(&[&created, &gone]), None);
+        let again = FileChange { kind: ChangeKind::Added, ..change("@@ -0,0 +1 @@\n+q\n") };
+        assert_eq!(shown(&combine(&[&created, &more, &again]).unwrap()), "@@ -1 +1 @@\n+q\n");
     }
 
     #[test]

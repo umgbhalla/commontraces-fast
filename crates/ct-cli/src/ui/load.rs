@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ct_trace::{Harness, Homes, Listed, Part, SessionInfo, Source, Step, Trace};
 
-use super::notes::Notes;
+use super::notes::{Change, Notes};
 use super::review::Subject;
 use crate::guard::safely;
 
@@ -19,6 +20,8 @@ pub enum Msg {
     Listed(Harness, Listed, bool),
     /// How many marks each session has.
     Marks(HashMap<String, usize>),
+    /// What is marked in a session, or why that can't be read or written.
+    Noted(String, Result<Notes, String>),
     /// Something of an open session: the number it was opened under, and what it is.
     Page(u64, Box<Answer>),
     /// Whether the terminal's background is dark.
@@ -35,10 +38,12 @@ pub enum Answer {
     Full(Box<Step>),
     /// Its records as they were written.
     Raw(String, Vec<String>),
-    /// What is marked in it.
-    Notes(Notes),
-    /// The steps that have these words where a page has no text of them.
-    Found(String, Vec<String>),
+    /// The steps that have these words where a page has no text of them, and whether all of them were looked at.
+    Found {
+        words: String,
+        ids: Vec<String>,
+        all: bool,
+    },
     /// One line for the person.
     Said(String),
     Failed(String),
@@ -51,8 +56,6 @@ pub enum Ask {
     Picture(Step, usize),
     /// Look for words, in lower case, in all of these steps.
     Find(String, Vec<Step>),
-    /// Mark a step, or write on it, or with None take the mark away.
-    Mark(String, Option<String>),
     /// Make its review, for the page of this number.
     Review(u64, Box<Subject>),
     /// Whether it is on the screen, and so has to be kept up to date.
@@ -114,22 +117,43 @@ fn list(harness: Harness, homes: &Homes, to: &Sender<Msg>, told: &Receiver<bool>
     }
 }
 
-/// Count the marks, on a thread of its own.
-pub fn marks(notes: &Path, to: &Sender<Msg>) {
-    let (notes, to) = (notes.to_owned(), to.clone());
-    std::thread::spawn(move || to.send(Msg::Marks(super::notes::counts(&notes))));
+/// What the thread that keeps the notes is asked.
+pub enum Pen {
+    Read(String),
+    /// The session, the step, and what is done to it.
+    Change(String, String, Change),
+}
+
+/// The one thread that reads and writes the notes. When the sender is dropped it writes what is left, and ends.
+pub fn pen(folder: &Path, to: &Sender<Msg>) -> (Sender<Pen>, JoinHandle<()>) {
+    let (ask, asked) = channel();
+    let (folder, to) = (folder.to_owned(), to.clone());
+    let thread = std::thread::spawn(move || {
+        let _ = to.send(Msg::Marks(super::notes::counts(&folder)));
+        for a in asked {
+            let (session, notes) = match a {
+                Pen::Read(session) => {
+                    let notes = safely(|| super::notes::load(&folder, &session));
+                    (session, notes)
+                }
+                Pen::Change(session, step, change) => {
+                    let notes = safely(|| super::notes::change(&folder, &session, &step, change));
+                    (session, notes)
+                }
+            };
+            let _ = to.send(Msg::Noted(session, notes.unwrap_or_else(Err)));
+        }
+    });
+    (ask, thread)
 }
 
 /// Open a session on a thread of its own. It ends when the sender is dropped.
-pub fn open(homes: &Homes, notes: &Path, info: &Arc<SessionInfo>, page: u64, to: &Sender<Msg>) -> Sender<Ask> {
+pub fn open(homes: &Homes, info: &Arc<SessionInfo>, page: u64, to: &Sender<Msg>) -> Sender<Ask> {
     let (ask, asked) = channel();
-    let (homes, info, to, notes) = (homes.clone(), Arc::clone(info), to.clone(), notes.to_owned());
+    let (homes, info, to) = (homes.clone(), Arc::clone(info), to.clone());
     std::thread::spawn(move || {
         let say = |a: Answer| to.send(Msg::Page(page, a.into())).is_ok();
-        say(super::notes::load(&notes, &info.id).map_or_else(Answer::Said, Answer::Notes));
-        // for the page of a review
-        let give = |page: u64, part: Part| to.send(Msg::Page(page, Answer::Part(part).into())).is_ok();
-        let done = safely(|| read(&homes, &notes, &info, &asked, &say, &give));
+        let done = safely(|| read(&homes, &info, &asked, &say, &to));
         if let Err(why) = done.unwrap_or_else(Err) {
             say(Answer::Failed(why));
         }
@@ -139,11 +163,10 @@ pub fn open(homes: &Homes, notes: &Path, info: &Arc<SessionInfo>, page: u64, to:
 
 fn read(
     homes: &Homes,
-    notes: &Path,
     info: &SessionInfo,
     asked: &Receiver<Ask>,
     say: &dyn Fn(Answer) -> bool,
-    give: &dyn Fn(u64, Part) -> bool,
+    to: &Sender<Msg>,
 ) -> Result<(), String> {
     let mut trace = ct_trace::open(homes, info)?;
     let mut closed = false;
@@ -180,14 +203,17 @@ fn read(
                 shown = now;
                 true
             }
-            Some(Ask::Mark(step, note)) => {
-                let all = super::notes::change(notes, &info.id, &step, note);
-                say(all.map_or_else(Answer::Said, Answer::Notes))
-            }
             Some(Ask::Review(page, subject)) => {
-                let made =
-                    safely(|| super::review::make(homes, trace.as_mut(), *subject, &mut |part| give(page, part)));
-                made.map_or_else(|bug| say(Answer::Said(bug)), |_| true)
+                // its agents take a while, and this session goes on
+                let (homes, to) = (homes.clone(), to.clone());
+                std::thread::spawn(move || {
+                    let say = |a: Answer| to.send(Msg::Page(page, a.into())).is_ok();
+                    let give = |part| say(Answer::Part(part));
+                    if let Err(why) = safely(|| super::review::make(&homes, *subject, &give)).unwrap_or_else(Err) {
+                        say(Answer::Failed(why));
+                    }
+                });
+                true
             }
             Some(a) => {
                 let answer = safely(|| answer(homes, trace.as_mut(), a));
@@ -222,31 +248,44 @@ fn answer(homes: &Homes, trace: &mut dyn Trace, ask: Ask) -> Answer {
         }),
         Ask::Find(words, steps) => {
             let end = Instant::now() + Duration::from_secs(5);
-            let mut found = vec![];
+            let (mut ids, mut whole) = (vec![], true);
             for s in steps {
                 if Instant::now() > end {
+                    whole = false;
                     break;
                 }
                 let all = trace.full(&s);
                 if all.is_ok_and(|s| s.any_text(&mut |t| ct_trace::text::has(t, &words))) {
-                    found.push(s.id);
+                    ids.push(s.id);
                 }
             }
-            Answer::Found(words, found)
+            Answer::Found { words, ids, all: whole }
         }
-        Ask::Shown(_) | Ask::Mark(..) | Ask::Review(..) => Answer::Said(String::new()),
+        Ask::Shown(_) | Ask::Review(..) => Answer::Said(String::new()),
     }
+}
+
+/// The only files that are opened. What a trace calls a picture could be anything, and the system would run some.
+const PICTURES: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "heic", "avif"];
+
+/// The ending for a picture's file, when it is one that may be opened.
+fn ending(name: &str) -> Option<&'static str> {
+    let end = name.rsplit(['.', '/']).next()?.to_ascii_lowercase();
+    PICTURES.into_iter().find(|p| *p == end)
 }
 
 fn show_picture(homes: &Homes, trace: &mut dyn Trace, step: &Step, n: usize) -> Result<String, String> {
     let all = super::page::pictures(step);
     let p = all.get(n).ok_or("there is no picture here")?;
-    let path = if let Some(path) = p.path.as_ref().filter(|p| std::path::Path::new(p).is_file()) {
+    if p.path.as_ref().is_some_and(|p| ending(p).is_none()) {
+        return Err("that file isn't a picture ct opens".into());
+    }
+    let is_there = |p: &&String| Path::new(p).is_absolute() && Path::new(p).is_file();
+    let path = if let Some(path) = p.path.as_ref().filter(is_there) {
         path.clone()
     } else {
         let bytes = trace.picture(step, n)?;
-        let end = p.kind.rsplit('/').next().filter(|e| e.bytes().all(|b| b.is_ascii_alphanumeric()));
-        let end = end.filter(|e| !e.is_empty()).unwrap_or("png");
+        let end = ending(&p.kind).unwrap_or("png");
         let name = format!("{:016x}.{end}", crate::viewer::catalog::hash(&bytes));
         let path = homes.cache.join("pictures").join(name);
         crate::env::write_private(&path, &bytes).map_err(|e| format!("the picture can't be written: {e}"))?;
@@ -258,4 +297,30 @@ fn show_picture(homes: &Homes, trace: &mut dyn Trace, step: &Step, n: usize) -> 
     let mut child = run.map_err(|e| format!("{program} doesn't start: {e}"))?;
     let _ = child.wait();
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pictures_are_opened() {
+        for bad in ["image/terminal", "/a/b.command", "/a/run.app", "x.png.sh", "", "image/svg+xml", "png "] {
+            assert_eq!(ending(bad), None, "{bad}");
+        }
+        assert_eq!((ending("image/png"), ending("/a/B.JPG")), (Some("png"), Some("jpg")));
+    }
+
+    #[test]
+    fn notes_are_written_before_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, from) = channel();
+        let (pen, thread) = pen(dir.path(), &to);
+        for i in 0..20 {
+            pen.send(Pen::Change("s".into(), i.to_string(), Change::Write("x".into()))).unwrap();
+        }
+        drop((pen, from));
+        thread.join().unwrap();
+        assert_eq!(super::super::notes::load(dir.path(), "s").unwrap().len(), 20);
+    }
 }

@@ -6,8 +6,10 @@
 
 - `crates/ct-trace`: the model that both harnesses share (sessions, turns, steps) and a source for each: `claude/`, `codex/`. `combine.rs` makes one diff of many changes to a file. It knows nothing of the screen.
 - `crates/ct-cli/src/ui`: the screens. `app.rs` has all state and what each key does, `list.rs` and `page.rs` one screen each, `load.rs` the threads that read, `review.rs` the page that sums a session up, `notes.rs` marks and notes, `render/` a step as lines, `doctor.rs` `ct doctor` and `ct show`.
-- One thread draws and reads no files. Two list the sessions, one for each harness. Each open session has a thread of its own, which follows it while it is on the screen.
+- One thread draws and reads no files. Two list the sessions, one for each harness. Each open session has a thread of its own, which follows it while it is on the screen. One keeps the marks and notes, and writes what is left before ct ends.
 - A step is found again by its id, so marks, and what is open or picked, stay when a session grows.
+- Nine or more like steps in a row (tool calls of one server, reads, what the model was told) show the first three and one line for the rest. Enter unfolds them. Failed, marked and open steps are never folded, and nothing is while there is a filter or a search.
+- Only files with a picture's ending are given to the system to open.
 - Text from a trace reaches the terminal only through `viewer::text::Text::add`, which makes it safe.
 - A bug in drawing a step costs that step, and one in reading a session costs that session (`guard::safely`).
 

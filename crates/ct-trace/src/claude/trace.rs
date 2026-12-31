@@ -6,6 +6,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use super::build::Builder;
 use super::live;
@@ -33,6 +34,8 @@ pub struct Session {
     home: PathBuf,
     /// The session itself, also when this is one of its agents.
     session: String,
+    /// When it was last asked whether its process is at work.
+    looked: Instant,
 }
 
 impl Session {
@@ -52,6 +55,7 @@ impl Session {
             built,
             home: homes.claude.clone(),
             session,
+            looked: Instant::now(),
         })
     }
 
@@ -102,6 +106,7 @@ impl Session {
     }
 
     fn settle(&mut self) {
+        self.looked = Instant::now();
         let last = |b: &Builder| b.turns.last().map_or(Status::Unknown, |t| t.status);
         let agent = self.info.id.contains('/');
         let live = live::all(&self.home);
@@ -199,7 +204,16 @@ impl Trace for Session {
     fn follow(&mut self) -> Result<Option<Part>> {
         let meta = std::fs::metadata(&self.file).map_err(|e| self.trouble(&e))?;
         if meta.ino() == self.inode && meta.len() == self.seen {
-            return Ok(None);
+            // one that was killed writes nothing about it
+            if self.info.status != Status::Running || self.looked.elapsed() < Duration::from_secs(1) {
+                return Ok(None);
+            }
+            self.settle();
+            if self.info.status == Status::Running {
+                return Ok(None);
+            }
+            let from = self.built.low.min(self.built.steps.len());
+            return Ok(Some(self.more(from)));
         }
         if meta.ino() != self.inode || meta.len() < self.read_to {
             return self.again().map(Some);

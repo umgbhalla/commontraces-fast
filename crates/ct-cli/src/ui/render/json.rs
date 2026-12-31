@@ -22,7 +22,12 @@ pub fn parse(b: &Body) -> Option<Value> {
 pub fn line(page: &Page, b: &Body) -> Text {
     let mut t = Text::new();
     let Some(Value::Object(fields)) = parse(b) else {
-        let s = one_line(&b.head, 300);
+        // a script can begin with a line for the tool that runs it
+        let mut script = b.head.trim_start();
+        while let Some((_, rest)) = script.split_once('\n').filter(|(first, _)| first.starts_with("//")) {
+            script = rest.trim_start();
+        }
+        let s = one_line(script, 300);
         t.add(Style::DIM, if s == "{}" { "" } else { &s });
         return t;
     };

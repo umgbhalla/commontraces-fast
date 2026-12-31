@@ -83,11 +83,17 @@ fn speed(homes: &ct_trace::Homes, all: Vec<ct_trace::SessionInfo>) {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ct_cli::ui::app::App;
     use ct_cli::ui::load::Msg;
-    let notes = std::env::temp_dir().join("ct-look-no-notes");
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let key = |c| Msg::Input(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
     {
-        let mut app = App::new(homes.clone(), notes.clone(), "", std::sync::mpsc::channel().0, (120, 40), true.into());
+        let mut app = App::new(
+            homes.clone(),
+            std::sync::mpsc::channel().0,
+            "",
+            std::sync::mpsc::channel().0,
+            (120, 40),
+            true.into(),
+        );
         let took = Instant::now();
         app.handle(Msg::Listed(
             ct_trace::Harness::Codex,
@@ -109,7 +115,7 @@ fn speed(homes: &ct_trace::Homes, all: Vec<ct_trace::SessionInfo>) {
         some.sort_by_key(|s| std::cmp::Reverse(s.bytes));
         for info in some.into_iter().take(4) {
             let (to, from) = std::sync::mpsc::channel();
-            let mut app = App::new(homes.clone(), notes.clone(), "", to, (120, 40), true.into());
+            let mut app = App::new(homes.clone(), std::sync::mpsc::channel().0, "", to, (120, 40), true.into());
             let mb = info.bytes >> 20;
             let sessions = vec![ct_trace::SessionInfo { parent: None, agent: None, ..info }];
             app.handle(Msg::Listed(harness, ct_trace::Listed { sessions, trouble: vec![] }, true));

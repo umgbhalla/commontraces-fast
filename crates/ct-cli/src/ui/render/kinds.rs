@@ -266,7 +266,7 @@ fn words(p: &mut Page, step: &Step, verb: &str, kind: &str, text: &Body) {
 }
 
 /// A command without the step into the folder that the session is in anyway, and its first line that does something.
-fn command_line<'a>(command: &'a str, folder: &str) -> (&'a str, usize) {
+fn command_line<'a>(command: &'a str, folder: &str) -> (&'a str, usize, &'a str) {
     let mut s = command.trim();
     if let Some(rest) = s.strip_prefix("cd ").filter(|_| !folder.is_empty()) {
         let after = rest.trim_start_matches(['"', '\'']).strip_prefix(folder.trim_end_matches('/'));
@@ -275,9 +275,16 @@ fn command_line<'a>(command: &'a str, folder: &str) -> (&'a str, usize) {
             s = cmd.trim_start();
         }
     }
+    let mut place = "";
+    if let Some((to, cmd)) = s.strip_prefix("cd ").and_then(|r| r.split_once(" && ").or_else(|| r.split_once("; ")))
+        && !to.contains(['\n', ';', '|', '&'])
+        && !cmd.trim().is_empty()
+    {
+        (place, s) = (to.trim().trim_matches(['"', '\'']), cmd.trim_start());
+    }
     let all = s.lines().filter(|l| !l.trim().is_empty()).count();
     let first = s.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
-    (first.or(s.lines().next()).unwrap_or(""), all.saturating_sub(1))
+    (first.or(s.lines().next()).unwrap_or(""), all.saturating_sub(1), place)
 }
 
 fn ran(p: &mut Page, step: &Step) {
@@ -299,12 +306,15 @@ fn ran(p: &mut Page, step: &Step) {
         how.insert(0, right(QUIET, "in the background", 4));
     }
     let as_failed = Step { status: Status::Failed, what: What::Bookkeeping { kind: String::new() }, ..step.clone() };
-    let (first, more) = command_line(command, p.look.folder);
+    let (first, more, place) = command_line(command, p.look.folder);
     let mut what = paint(first, shell(&[first]).0.as_ref().and_then(|c| c.first()), Style::PLAIN, &[], Style::PLAIN);
     let whole = more == 0 && first == command.trim() && what.width() + WHAT + 20 <= p.width;
     if more > 0 {
         what = what.cut(p.width.min(140).saturating_sub(WHAT + 34).max(20));
         what.add(QUIET, &format!("  +{}", many(more, "line")));
+    }
+    if !place.is_empty() {
+        what.add(QUIET, &format!("  in {}", place.trim_end_matches('/').rsplit('/').next().unwrap_or(place)));
     }
     if !about.is_empty() && !p.look.open {
         what.add(QUIET, "  # ").add(QUIET, &one_line(about, 200));

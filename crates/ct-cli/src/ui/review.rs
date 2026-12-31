@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ct_trace::{FileChange, Homes, Part, SessionInfo, Status, Step, Trace, Turn, What};
 
+use super::load::Ask;
 use super::notes::Notes;
 use super::render::{self, commas, many};
 use crate::guard::safely;
@@ -25,6 +27,8 @@ pub struct Subject {
     pub facts: String,
     /// The sessions under it.
     pub agents: Vec<Arc<SessionInfo>>,
+    /// Disconnected when the page is closed.
+    pub page: Receiver<Ask>,
 }
 
 /// How a step says where it is from: Enter goes there.
@@ -33,11 +37,12 @@ const FROM: &str = "from:";
 /// The session and the step that a line of the review is about.
 #[must_use]
 pub fn origin(id: &str) -> Option<(&str, &str)> {
-    id.strip_prefix(FROM)?.split_once('\n')
+    id.strip_prefix(FROM)?.split_once('\n')?.1.split_once('\n')
 }
 
-fn link(session: &str, step: &str) -> String {
-    format!("{FROM}{session}\n{step}")
+/// The part of the page is in it: a step can be marked and failed too.
+fn link(part: &str, session: &str, step: &str) -> String {
+    format!("{FROM}{part}\n{session}\n{step}")
 }
 
 fn plain(id: String, what: What) -> Step {
@@ -48,21 +53,32 @@ fn plain(id: String, what: What) -> Step {
 /// A step that matters to a review.
 #[must_use]
 pub fn matters(s: &Step) -> bool {
-    matches!(s.what, What::Edited { .. }) || s.status == Status::Failed
+    // a search that finds nothing ends with 1 too
+    let nothing = matches!(&s.what, What::Ran { exit: Some(1), output, errors, .. }
+        if output.is_empty() && errors.is_empty());
+    matches!(s.what, What::Edited { .. }) || (s.status == Status::Failed && !nothing)
 }
 
 /// A changed or failed step, and the session it is in.
 type Found = (Arc<SessionInfo>, Step);
 
 /// Read what the agents did. The ones there is no time for are counted.
-fn of_agents(homes: &Homes, agents: &[Arc<SessionInfo>], most: Duration) -> (Vec<Found>, usize) {
+fn of_agents(
+    homes: &Homes,
+    agents: &[Arc<SessionInfo>],
+    most: Duration,
+    is_open: &dyn Fn() -> bool,
+) -> (Vec<Found>, usize) {
     let (next, end) = (AtomicUsize::new(0), Instant::now() + most);
+    let stop = AtomicBool::new(false);
+    let is_over = || stop.load(Ordering::Relaxed) || Instant::now() > end;
     let (found, read) = (Mutex::new(vec![]), AtomicUsize::new(0));
     std::thread::scope(|scope| {
+        let mut threads = vec![];
         for _ in 0..4.min(agents.len()) {
-            scope.spawn(|| {
+            threads.push(scope.spawn(|| {
                 while let Some(info) = agents.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if Instant::now() > end {
+                    if is_over() {
                         return;
                     }
                     let steps = safely(|| {
@@ -72,7 +88,7 @@ fn of_agents(homes: &Homes, agents: &[Arc<SessionInfo>], most: Duration) -> (Vec
                             if let Part::All { steps, .. } = part {
                                 all = steps;
                             }
-                            true
+                            !is_over()
                         })?;
                         all.retain(|s| matters(s) && !s.aside);
                         whole(trace.as_mut(), &mut all, end);
@@ -84,7 +100,13 @@ fn of_agents(homes: &Homes, agents: &[Arc<SessionInfo>], most: Duration) -> (Vec
                         found.lock().unwrap_or_else(PoisonError::into_inner).extend(steps);
                     }
                 }
-            });
+            }));
+        }
+        while !threads.iter().all(std::thread::ScopedJoinHandle::is_finished) {
+            if !is_open() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     });
     let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -104,25 +126,36 @@ fn whole(trace: &mut dyn Trace, steps: &mut [Step], end: Instant) {
 }
 
 /// Make the page. It is given twice when there are agents: the session's own part doesn't wait for theirs.
-pub fn make(homes: &Homes, trace: &mut dyn Trace, mut subject: Subject, give: &mut dyn FnMut(Part) -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(3);
-    whole(trace, &mut subject.steps, end);
-    let steps = std::mem::take(&mut subject.steps);
+///
+/// # Errors
+/// When the session can't be opened.
+pub fn make(homes: &Homes, mut subject: Subject, give: &dyn Fn(Part) -> bool) -> Result<(), String> {
+    let mut steps = std::mem::take(&mut subject.steps);
+    if steps.iter().any(Step::is_cut) {
+        let end = Instant::now() + Duration::from_secs(3);
+        whole(ct_trace::open(homes, &subject.info)?.as_mut(), &mut steps, end);
+    }
     let mut found: Vec<Found> = steps.into_iter().map(|s| (Arc::clone(&subject.info), s)).collect();
     if subject.agents.is_empty() {
-        return give(page(&subject, &found, ""));
+        give(page(&subject, &found, ""));
+        return Ok(());
     }
+    let is_open = || !matches!(subject.page.try_recv(), Err(TryRecvError::Disconnected));
     let reading = format!("reading {}", many(subject.agents.len(), "agent"));
     if !give(page(&subject, &found, &reading)) {
-        return false;
+        return Ok(());
     }
-    let (theirs, left) = of_agents(homes, &subject.agents, Duration::from_secs(20));
+    let (theirs, left) = of_agents(homes, &subject.agents, Duration::from_secs(20), &is_open);
+    if !is_open() {
+        return Ok(());
+    }
     found.extend(theirs);
     let mut more = format!("with {}", many(subject.agents.len() - left, "agent"));
     if left > 0 {
         let _ = write!(more, ", {left} not read");
     }
-    give(page(&subject, &found, &more))
+    give(page(&subject, &found, &more));
+    Ok(())
 }
 
 /// A path that is the same for every session: some name files from their folder.
@@ -178,7 +211,8 @@ fn page(subject: &Subject, found: &[Found], agents: &str) -> Part {
     if !asked.is_empty() {
         head(&mut steps, "Asked", many(asked.len(), "time"));
         for (t, start) in asked {
-            let mut s = plain(link(own, start), What::Note { kind: String::new(), text: render::asked(t).into() });
+            let mut s =
+                plain(link("asked", own, start), What::Note { kind: String::new(), text: render::asked(t).into() });
             (s.status, s.took, s.started) = (t.status, t.took, t.started);
             steps.push(s);
         }
@@ -188,7 +222,7 @@ fn page(subject: &Subject, found: &[Found], agents: &str) -> Part {
         head(&mut steps, "Marked", many(subject.notes.len(), "step"));
         for (id, note) in &subject.notes {
             let text = if note.is_empty() { "marked, nothing written on it" } else { note };
-            steps.push(plain(link(own, id), What::Note { kind: String::new(), text: text.into() }));
+            steps.push(plain(link("marked", own, id), What::Note { kind: String::new(), text: text.into() }));
         }
     }
 
@@ -199,7 +233,9 @@ fn page(subject: &Subject, found: &[Found], agents: &str) -> Part {
     files.retain(|(f, _)| !(f.hunks.is_empty() && f.cut && f.added + f.removed == 0));
     let touched = touched - files.len();
     // the project's own first
-    files.sort_by_cached_key(|(f, _)| (!f.path.starts_with(&folder), f.path.clone()));
+    // the harness's and git's own files come after the work
+    let hidden = |path: &str| path.strip_prefix(&folder).unwrap_or(path).trim_start_matches('/').starts_with('.');
+    files.sort_by_cached_key(|(f, _)| (!f.path.starts_with(&folder), hidden(&f.path), f.path.clone()));
     let (added, removed) = files.iter().fold((0, 0), |n, (f, _)| (n.0 + f.added, n.1 + f.removed));
     let changes = format!("+{} -{}", commas(added as u64), commas(removed as u64));
     let more = if files.is_empty() { "nothing".into() } else { format!("{}  {changes}", many(files.len(), "file")) };
@@ -217,8 +253,9 @@ fn page(subject: &Subject, found: &[Found], agents: &str) -> Part {
         let first = steps.len();
         outline.push(Turn { asked: format!("  {short}"), first, status: Status::Done, ..Turn::default() });
         let said = if n > 1 { format!("{n} changes together") } else { String::new() };
+        let f_path = f.path.clone();
         let what = What::Edited { said: said.as_str().into(), files: vec![f] };
-        steps.push(plain(format!("file:{first}"), what));
+        steps.push(plain(format!("file:{}", f_path), what));
     }
     turns.extend(outline);
 
@@ -245,7 +282,7 @@ fn page(subject: &Subject, found: &[Found], agents: &str) -> Part {
             }
             for s in some.into_iter().take(MOST - n) {
                 n += 1;
-                steps.push(Step { id: link(&info.id, &s.id), ..s.clone() });
+                steps.push(Step { id: link("failed", &info.id, &s.id), ..s.clone() });
             }
             if n == MOST {
                 break;
@@ -284,6 +321,7 @@ mod tests {
             starts: vec!["p1".into()],
             facts: "2m".into(),
             agents: vec![],
+            page: std::sync::mpsc::channel().1,
         };
         let Part::All { steps, turns, .. } = page(&subject, &found, "") else { panic!("not all") };
         let outline: Vec<_> = turns.iter().map(|t| t.asked.trim()).collect();

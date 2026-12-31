@@ -339,7 +339,9 @@ fn hunk(v: &Value) -> Hunk {
         }
     });
     let at = |k| n(v, k).and_then(|n| usize::try_from(n).ok());
-    Hunk { old: at("oldStart"), new: at("newStart"), lines: lines.collect() }
+    // into an empty file it says line 1, and means before it
+    let old = at("oldStart").map(|o| if n(v, "oldLines") == Some(0) && o == 1 { 0 } else { o });
+    Hunk { old, new: at("newStart"), lines: lines.collect() }
 }
 
 /// The files a command changed, as the harness saw it.

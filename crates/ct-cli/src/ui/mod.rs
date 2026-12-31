@@ -155,7 +155,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     let (to, from) = channel();
     let homes = homes(env);
     let notes = env.config_dir().join("notes");
-    load::marks(&notes, &to);
+    let (pen, keeper) = load::pen(&notes, &to);
     let listers = load::lister(&homes, &to);
     signals(to.clone())?;
     let gone = to.clone();
@@ -164,7 +164,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
     })?;
     let colours = Colours::of(|n| env.var(n));
     input(to.clone(), colours.dark.is_none() && matches!(colours.depth, Depth::Many | Depth::All));
-    let mut app = App::new(homes, notes, &env.home, to, term::size(), colours);
+    let mut app = App::new(homes, pen, &env.home, to, term::size(), colours);
     let mut shows_list = true;
     let mut wait = FIRST;
     while !app.ended {
@@ -198,6 +198,9 @@ pub fn run(env: &Env) -> std::io::Result<()> {
         }
     }
     drop(screen);
+    // the notes are written before it ends
+    drop(app);
+    let _ = keeper.join();
     if let Some(bug) = crate::guard::last() {
         eprintln!("{bug}");
     }

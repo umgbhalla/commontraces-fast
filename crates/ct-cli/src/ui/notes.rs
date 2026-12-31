@@ -37,16 +37,29 @@ pub fn load(folder: &Path, session: &str) -> Result<Notes, String> {
     }
 }
 
-/// Mark a step, write on it, or with None take the mark away. What another ct wrote meanwhile stays.
+/// What is done to a step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// Mark it, or take the mark away. A mark with words on it stays.
+    Mark,
+    /// Write on it. No words take the mark away too.
+    Write(String),
+}
+
+/// Change the mark of a step. The file says what is there now: another ct may have written meanwhile.
 ///
 /// # Errors
-/// When it can't be written.
-pub fn change(folder: &Path, session: &str, step: &str, note: Option<String>) -> Result<Notes, String> {
+/// When it can't be written, or a mark has words on it.
+pub fn change(folder: &Path, session: &str, step: &str, change: Change) -> Result<Notes, String> {
     let mut notes = load(folder, session)?;
-    match note {
-        Some(n) => notes.insert(step.to_owned(), n),
-        None => notes.remove(step),
-    };
+    match (change, notes.get(step)) {
+        (Change::Mark, None) => drop(notes.insert(step.to_owned(), String::new())),
+        (Change::Mark, Some(words)) if !words.is_empty() => {
+            return Err("there is a note on it: c changes it, and without words it goes".into());
+        }
+        (Change::Write(words), _) if !words.is_empty() => drop(notes.insert(step.to_owned(), words)),
+        (Change::Mark | Change::Write(_), _) => drop(notes.remove(step)),
+    }
     let path = path(folder, session);
     let done = if notes.is_empty() {
         std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
@@ -76,9 +89,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = &dir.path().join("notes");
         assert!(load(at, "s").unwrap().is_empty() && counts(at).is_empty());
-        change(at, "s", "one", Some(String::new())).unwrap();
-        change(at, "s", "two", Some("why \"this\"?\n".into())).unwrap();
-        change(at, "t", "x", Some(String::new())).unwrap();
+        change(at, "s", "one", Change::Mark).unwrap();
+        change(at, "s", "two", Change::Write("why \"this\"?\n".into())).unwrap();
+        change(at, "t", "x", Change::Mark).unwrap();
         assert_eq!(load(at, "s").unwrap()["two"], "why \"this\"?\n");
         assert_eq!((counts(at)["s"], counts(at)["t"]), (2, 1));
         #[cfg(unix)]
@@ -86,9 +99,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(path(at, "s")).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        change(at, "t", "x", None).unwrap();
+        assert!(change(at, "s", "two", Change::Mark).is_err() && load(at, "s").unwrap().len() == 2);
+        change(at, "t", "x", Change::Mark).unwrap();
         assert!(!path(at, "t").exists());
         std::fs::write(path(at, "s"), "{}").unwrap();
-        assert!(change(at, "s", "one", None).is_err() && path(at, "s").exists());
+        assert!(change(at, "s", "one", Change::Mark).is_err() && path(at, "s").exists());
     }
 }

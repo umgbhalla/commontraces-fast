@@ -162,6 +162,16 @@ pub struct Page {
     raw: Option<Raw>,
     pub words: String,
     sought: Option<Sought>,
+    /// Many like steps in a row are one line: the first of them that is hidden, and where they end.
+    folds: HashMap<usize, usize>,
+    /// The runs that were unfolded, by the step that begins them.
+    unfolded: HashSet<String>,
+    /// How the source says a step stands, where the list knew more.
+    own: HashMap<usize, (Status, Option<f64>)>,
+    /// The last picked step's place in steps, for when none is shown.
+    place: usize,
+    /// The step that was picked when the words were looked for.
+    searched_at: Option<String>,
     pub only: Only,
     /// Not a session but what one came to.
     pub is_review: bool,
@@ -201,6 +211,11 @@ impl Page {
             raw: None,
             words: String::new(),
             sought: None,
+            folds: HashMap::new(),
+            unfolded: HashSet::new(),
+            own: HashMap::new(),
+            place: 0,
+            searched_at: None,
             only: Only::All,
             is_review: false,
             notes: Notes::new(),
@@ -222,8 +237,17 @@ impl Page {
             Answer::Part(part) => self.part(part),
             Answer::Full(step) => {
                 if let Some(i) = self.steps.iter().rposition(|s| s.id == step.id) {
+                    if self.steps[i].from != step.from {
+                        // it has gone on since it was asked for
+                        if self.open.contains(&step.id) {
+                            self.ask(Ask::Full(self.steps[i].clone()));
+                        }
+                        return None;
+                    }
                     self.steps[i] = *step;
+                    self.own.remove(&i);
                     self.forget(i);
+                    self.clamp_top();
                     if self.reveal.is_some() && self.reveal == self.step().map(|s| s.id.clone()) {
                         self.show_hit(false);
                     }
@@ -234,29 +258,49 @@ impl Page {
                     self.raw = Some(Raw { lines: laid_out(&records), top: 0 });
                 }
             }
-            Answer::Notes(notes) => {
-                self.notes = notes;
-                self.forget_all();
-                if self.only == Only::Marked {
-                    self.keep_picked(Page::choose_shown);
-                }
-            }
-            Answer::Found(words, ids) => {
+            Answer::Found { words, ids, all } => {
                 if words == self.words.to_lowercase() {
-                    let n = ids.len();
+                    let any = !ids.is_empty();
                     self.found = ids.into_iter().collect();
+                    let stayed = self.searched_at.take().is_some_and(|at| self.step().is_some_and(|s| s.id == at));
                     let here = self.step().is_some_and(|s| self.has(s));
-                    if n > 0 && !here {
+                    if stayed && any && !here {
                         let _ = self.next_found(true) || self.next_found(false);
                     }
-                    let is_anywhere = n > 0 || here;
-                    return (!is_anywhere).then(|| "nothing in this session has these words".to_owned());
+                    if !any && !self.shown.iter().any(|i| self.has(&self.steps[*i])) {
+                        return Some(self.why_none(all).into());
+                    }
                 }
             }
             Answer::Said(what) => return Some(what).filter(|w| !w.is_empty()),
             Answer::Failed(why) => self.state = State::Failed(why),
         }
         None
+    }
+
+    /// Why no step that is shown has the words.
+    fn why_none(&self, all: bool) -> &'static str {
+        if self.only != Only::All && self.steps.iter().any(|s| self.has(s)) {
+            "only steps that aren't shown have these words: 0 shows all"
+        } else if all {
+            "nothing in this session has these words"
+        } else {
+            "nothing found, but not all of its long texts were searched"
+        }
+    }
+
+    /// What is marked in it, as it was written.
+    pub fn take_notes(&mut self, notes: Notes) {
+        self.notes = notes;
+        if self.follows {
+            self.choose_shown();
+            self.forget_all();
+            self.last_in_sight();
+        } else {
+            let touched = self.touched;
+            self.keep_picked(Page::choose_shown);
+            self.touched = touched;
+        }
     }
 
     fn part(&mut self, part: Part) {
@@ -275,20 +319,29 @@ impl Page {
                 self.drawn.retain(|i, _| *i < from);
                 self.lines.retain(|i, _| *i < from);
                 self.waiting.retain(|i| *i < from);
+                self.hits.retain(|i, _| *i < from);
+                self.own.retain(|i, _| *i < from);
+                let (picked, top) = (self.place_of(self.picked), self.place_of(self.top.0));
                 self.choose_shown();
+                // what came again is cut again
+                for s in self.steps.iter().skip(from).filter(|s| s.is_cut() && self.open.contains(&s.id)) {
+                    self.ask(Ask::Full(s.clone()));
+                }
                 if self.follows {
-                    self.end(true);
+                    self.last_in_sight();
                 } else {
-                    self.picked = self.picked.min(self.shown.len().saturating_sub(1));
-                    self.top.0 = self.top.0.min(self.picked);
+                    self.picked = self.at_or_after(picked);
+                    self.top.0 = self.at_or_after(top).min(self.picked);
+                    self.clamp_top();
                 }
                 return;
             }
         }
         self.forget_all();
+        self.own.clear();
         self.choose_shown();
         if self.follows {
-            self.end(true);
+            self.last_in_sight();
         } else if self.touched {
             // everything is there now: stay where the person is
             let at = |id: Option<String>| {
@@ -299,6 +352,7 @@ impl Page {
             // a step can have another id when all is read
             self.picked = picked.unwrap_or(self.shown.len().saturating_sub(from_end));
             self.top = (top.unwrap_or(self.picked), if top.is_some() { self.top.1 } else { 0 });
+            self.clamp_top();
         } else {
             // what the harness told the model comes before the first prompt, and is there to scroll up to
             let first = self.shown.iter().position(|i| render::is_prompt(&self.steps[*i])).unwrap_or(0);
@@ -308,21 +362,50 @@ impl Page {
         self.go_sought();
     }
 
+    /// The place in steps of a shown one.
+    fn place_of(&self, at: usize) -> usize {
+        self.shown.get(at).copied().unwrap_or(self.place)
+    }
+
+    /// The first shown step from a place in steps on, or else the last one.
+    fn at_or_after(&self, i: usize) -> usize {
+        // a step in a fold is where the fold is
+        let i = self.folds.iter().find(|(from, to)| (**from..**to).contains(&i)).map_or(i, |f| *f.0);
+        self.shown.partition_point(|s| *s < i).min(self.shown.len().saturating_sub(1))
+    }
+
+    /// The first line on the screen is one of its step's, whatever has become of that.
+    fn clamp_top(&mut self) {
+        if self.shown.is_empty() {
+            self.top = (0, 0);
+            return;
+        }
+        self.top.0 = self.top.0.min(self.shown.len() - 1);
+        self.top.1 = self.top.1.min(self.lines(self.top.0).len().saturating_sub(1));
+        self.settle();
+    }
+
     /// What the list knows of the agents: how they stand now, what they were asked, their model and time.
     pub fn learn(&mut self, store: &Store, now: f64) {
         let mut changed = vec![];
         for (i, step) in self.steps.iter_mut().enumerate() {
             let before = step.status;
+            let is_agents = matches!(&step.what, What::Workflow { .. })
+                || matches!(&step.what, What::Agent { verb, .. } if verb == "started");
+            if !is_agents {
+                continue;
+            }
+            let (own, own_took) = *self.own.entry(i).or_insert((step.status, step.took));
+            let is_open = matches!(own, Status::Unknown | Status::Running);
             match &mut step.what {
-                What::Agent { verb, name, kind, task, model, sessions, .. } if verb == "started" => {
+                What::Agent { name, kind, task, model, sessions, .. } => {
                     let Some(s) = sessions.first().and_then(|id| store.get(id)) else { continue };
                     let was = (before, step.took, model.len(), name.len(), task.head.len());
-                    if matches!(before, Status::Unknown | Status::Running) && s.status != Status::Unknown {
-                        step.status = s.status;
-                    }
+                    // one that was killed is Unknown to the list, and no longer at work
+                    step.status = if is_open { s.status } else { own };
                     // an agent's own time says more than how long its start took
                     if step.status != Status::Running {
-                        step.took = lasted(s, now).filter(|t| *t > step.took.unwrap_or(0.0)).or(step.took);
+                        step.took = lasted(s, now).filter(|t| *t > own_took.unwrap_or(0.0)).or(own_took);
                     }
                     if !s.model.is_empty() {
                         model.clone_from(&s.model);
@@ -346,9 +429,11 @@ impl Page {
                     let of = |s: &&Arc<SessionInfo>| s.agent.as_ref().is_some_and(|a| a.run.as_ref() == Some(run));
                     let all: Vec<_> = store.children(&self.info.id).iter().filter(of).collect();
                     let now = (all.len(), all.iter().filter(|s| s.status == Status::Running).count());
-                    if now.1 > 0 && step.status == Status::Unknown {
-                        step.status = Status::Running;
-                    }
+                    step.status = match own {
+                        _ if is_open && now.1 > 0 => Status::Running,
+                        Status::Running if self.info.status != Status::Running => Status::Unknown,
+                        own => own,
+                    };
                     if now != *agents || before != step.status {
                         *agents = now;
                         changed.push(i);
@@ -386,12 +471,12 @@ impl Page {
         };
         if let Some(at) = self.steps.iter().position(is_it) {
             self.sought = None;
-            if !self.shown.contains(&at) {
+            if !self.shown.contains(&at) || self.folds.contains_key(&at) {
                 self.only = Only::All;
-                self.choose_shown();
-                self.forget_all();
+                self.everything |= is_quiet(&self.steps[at]);
+                self.unfold(at);
             }
-            self.go(self.shown.partition_point(|i| *i < at));
+            self.go(self.at_or_after(at));
             self.top = (self.picked, 0);
             self.settle();
         } else if self.state == State::Ready {
@@ -409,15 +494,132 @@ impl Page {
         let all = self.steps.iter().enumerate();
         let fits = |s: &Step| (self.everything || !is_quiet(s)) && self.only.has(s, &self.notes);
         self.shown = all.filter(|(_, s)| fits(s)).map(|(i, _)| i).collect();
+        for i in std::mem::take(&mut self.folds).into_keys() {
+            self.forget(i);
+        }
+        if self.only == Only::All && self.words.is_empty() && !self.is_review {
+            self.fold();
+        }
+    }
+
+    /// Make one line of many like steps in a row. The first few of them stay.
+    fn fold(&mut self) {
+        const STAY: usize = 3;
+        const MANY: usize = 9;
+        let mut out = Vec::with_capacity(self.shown.len());
+        let mut at = 0;
+        while at < self.shown.len() {
+            let sort = self.sort(self.shown[at]);
+            let mut end = at + 1;
+            while sort.is_some() && end < self.shown.len() && self.sort(self.shown[end]) == sort {
+                end += 1;
+            }
+            // what is being done now is seen
+            let is_now = end == self.shown.len() && self.info.status == Status::Running;
+            if end - at < MANY || is_now || self.unfolded.contains(&self.steps[self.shown[at]].id) {
+                out.extend_from_slice(&self.shown[at..end]);
+            } else {
+                let first = self.shown[at + STAY];
+                out.extend_from_slice(&self.shown[at..=at + STAY]);
+                self.folds.insert(first, self.shown[end - 1] + 1);
+            }
+            at = end;
+        }
+        self.shown = out;
+        for i in self.folds.keys().copied().collect::<Vec<_>>() {
+            self.forget(i);
+        }
+    }
+
+    /// What a step has in common with others that it can be folded with. None for one that has to be seen.
+    fn sort(&self, i: usize) -> Option<&str> {
+        let s = &self.steps[i];
+        if s.status == Status::Failed || self.open.contains(&s.id) || self.notes.contains_key(&s.id) {
+            return None;
+        }
+        match &s.what {
+            What::Tool { server, name, pictures, .. } if pictures.is_empty() => {
+                Some(if server.is_empty() { name } else { server })
+            }
+            What::Read { pictures, .. } if pictures.is_empty() => Some("\0looked"),
+            What::Searched { .. } => Some("\0looked"),
+            What::Web { .. } => Some("\0web"),
+            What::Context { .. } => Some("\0context"),
+            _ => None,
+        }
+    }
+
+    /// Show all of the run that a step is in.
+    fn unfold(&mut self, i: usize) {
+        let run = self.folds.iter().find(|(from, to)| (**from..**to).contains(&i)).map(|f| *f.0);
+        if let Some(from) = run {
+            // the step that begins the run is a few before the fold
+            let at = self.shown.partition_point(|s| *s < from);
+            let first = at.saturating_sub(3);
+            self.unfolded.insert(self.steps[self.shown[first]].id.clone());
+        }
+        self.choose_shown();
+        self.forget_all();
+    }
+
+    /// Unfold the picked line. False when it is a step.
+    pub fn open_fold(&mut self) -> bool {
+        let Some(&i) = self.shown.get(self.picked).filter(|i| self.folds.contains_key(i)) else { return false };
+        self.unfold(i);
+        self.top.0 = self.top.0.min(self.picked);
+        self.go(self.at_or_after(i));
+        true
+    }
+
+    /// The line that stands for the steps from one place to another.
+    fn fold_line(&self, from: usize, to: usize, width: usize) -> Line {
+        let mut counts: Vec<(&str, usize)> = vec![];
+        let hidden = self.steps[from..to].iter().filter(|s| self.everything || !is_quiet(s));
+        for s in hidden {
+            let name = match &s.what {
+                What::Tool { name, .. } => name,
+                What::Read { .. } => "read",
+                What::Searched { .. } => "searched",
+                What::Web { .. } => "web",
+                What::Context { kind, .. } => kind,
+                _ => "",
+            };
+            match counts.iter_mut().find(|c| c.0 == name) {
+                Some(c) => c.1 += 1,
+                None => counts.push((name, 1)),
+            }
+        }
+        let n: usize = counts.iter().map(|c| c.1).sum();
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let names: Vec<String> = counts
+            .iter()
+            .map(|c| if c.1 == 1 { c.0.into() } else { format!("{} {}", render::commas(c.1 as u64), c.0) })
+            .collect();
+        let mut t = Text::of(Style::DIM, "            … ");
+        t.add(Style::PLAIN, &format!("{} more like these", render::commas(n as u64)));
+        t.add(Style::DIM, "  ").add(Style::DIM, &names.join(", "));
+        t.cut(width).into()
     }
 
     /// Change what is shown, and stay as near as can be.
     fn keep_picked(&mut self, change: impl FnOnce(&mut Page)) {
-        let at = self.shown.get(self.picked).copied().unwrap_or(0);
+        self.place = self.place_of(self.picked);
+        // it stays on the row of the screen where it is
+        let row = if self.shown.is_empty() { 0 } else { self.row() };
         change(self);
         self.forget_all();
         self.top = (0, 0);
-        self.go(self.shown.partition_point(|i| *i < at));
+        self.go(self.at_or_after(self.place));
+        if !self.shown.is_empty() {
+            self.top = (self.picked, 0);
+            self.move_top(-(row as isize));
+        }
+    }
+
+    /// The row of the screen that the picked step begins on.
+    fn row(&mut self) -> usize {
+        let before: usize = (self.top.0..self.picked).map(|at| self.lines(at).len()).sum();
+        before.saturating_sub(self.top.1).min(self.area.1.saturating_sub(1))
     }
 
     /// Show only some of the steps.
@@ -452,12 +654,12 @@ impl Page {
 
     /// Lay it out for a place on the screen.
     pub fn place(&mut self, width: usize, height: usize, column: usize, now: f64) {
-        if (width, column) != (self.area.0, self.area.2) {
-            self.forget_all();
-            self.top.1 = 0;
-        }
-        let taller = height != self.area.1;
+        let before = self.area;
         self.area = (width, height, column);
+        if (width, column) != (before.0, before.2) {
+            self.forget_all();
+            self.clamp_top();
+        }
         if now - self.now >= 1.0 {
             self.now = now;
             let steps = &self.steps;
@@ -474,8 +676,12 @@ impl Page {
         if self.lines.len() > 4000 {
             self.forget_all();
         }
-        if taller && self.follows {
-            self.end(true);
+        if self.area != before && !self.shown.is_empty() {
+            if self.follows {
+                self.last_in_sight();
+            } else {
+                self.show_picked();
+            }
         }
     }
 
@@ -511,8 +717,14 @@ impl Page {
         if let Some(l) = self.drawn.get(&i) {
             return Rc::clone(l);
         }
-        let step = &self.steps[i];
         let (width, _, column) = self.area;
+        if let Some(to) = self.folds.get(&i) {
+            let line = self.fold_line(i, *to, width.saturating_sub(2)).text.line(column + 2, self.colour);
+            let out = Rc::new(vec![line]);
+            self.drawn.insert(i, Rc::clone(&out));
+            return out;
+        }
+        let step = &self.steps[i];
         let look = Look {
             width: width.saturating_sub(2),
             open: self.open.contains(&step.id),
@@ -717,13 +929,20 @@ impl Page {
             return;
         }
         if last {
-            self.picked = self.shown.len() - 1;
-            self.top = self.lowest();
+            self.last_in_sight();
         } else {
             (self.picked, self.top) = (0, (0, 0));
             self.touched = true;
         }
         self.follows = last;
+    }
+
+    /// Show the last steps, whatever lies over them.
+    fn last_in_sight(&mut self) {
+        if !self.shown.is_empty() {
+            self.picked = self.shown.len() - 1;
+            self.top = self.lowest();
+        }
     }
 
     /// Go to the next of a kind, or the one before. False when there is none.
@@ -788,12 +1007,14 @@ impl Page {
         found.is_some()
     }
 
-    pub fn look_for(&mut self, words: String) -> bool {
+    /// What comes back is a line for the person.
+    pub fn look_for(&mut self, words: String) -> Option<&'static str> {
         self.words = words;
         self.found.clear();
-        self.forget_all();
+        // nothing is folded while there are words
+        self.keep_picked(Page::choose_shown);
         if self.words.is_empty() {
-            return true;
+            return None;
         }
         // texts that are cut here are looked through where all of them is
         let cut: Vec<Step> = self.steps.iter().filter(|s| s.is_cut() && !self.has(s)).cloned().collect();
@@ -805,20 +1026,11 @@ impl Page {
         if here {
             self.show_hit(true);
         }
-        here || self.next_found(true) || self.next_found(false) || asked
-    }
-
-    /// Mark the picked step, or take its mark away.
-    pub fn mark(&mut self) {
-        let Some(id) = self.step().map(|s| s.id.clone()) else { return };
-        let note = if self.notes.contains_key(&id) { None } else { Some(String::new()) };
-        self.ask(Ask::Mark(id, note));
-    }
-
-    pub fn write_note(&mut self, note: String) {
-        if let Some(s) = self.step() {
-            self.ask(Ask::Mark(s.id.clone(), Some(note.trim().to_owned())));
+        if here || self.next_found(true) || self.next_found(false) {
+            return None;
         }
+        self.searched_at = self.step().map(|s| s.id.clone());
+        Some(if asked { "looking in the long texts" } else { self.why_none(true) })
     }
 
     /// What is written on the picked step.
@@ -859,7 +1071,7 @@ impl Page {
         }
         if !self.words.is_empty() {
             self.words.clear();
-            self.forget_all();
+            self.keep_picked(Page::choose_shown);
             return true;
         }
         false
@@ -870,9 +1082,10 @@ impl Page {
         self.raw.is_some()
     }
 
-    pub fn click(&mut self, row: usize) {
+    /// Pick the step on a row of the screen. False when there is none.
+    pub fn click(&mut self, row: usize) -> bool {
         if self.raw.is_some() || self.shown.is_empty() {
-            return;
+            return false;
         }
         let mut left = row + self.top.1;
         for at in self.top.0..self.shown.len() {
@@ -881,10 +1094,11 @@ impl Page {
                 self.picked = at;
                 self.touched = true;
                 self.follows = false;
-                return;
+                return true;
             }
             left -= n;
         }
+        false
     }
 
     /// Which turn the picked step is in.
@@ -1043,7 +1257,7 @@ mod tests {
         assert!(p.follows && picked(&p) == "49");
         p.scroll(-10_000);
         assert_eq!((picked(&p) == "49", p.top, p.follows), (false, (0, 0), false));
-        assert!(p.look_for("answer 33".into()) && picked(&p) == "33");
+        assert!(p.look_for("answer 33".into()).is_none() && picked(&p) == "33");
         p.toggle_everything();
         assert_eq!((picked(&p), p.at().1), ("33", 50));
     }
@@ -1054,20 +1268,102 @@ mod tests {
         p.jump(Kind::Failure, true);
         p.show_only(Only::Failed);
         assert!((0..9).all(|_| p.step().is_some_and(|s| s.status == Status::Failed) || p.jump(Kind::Failure, true)));
-        p.take(Answer::Notes(Notes::from([("20".into(), "why this?".into())])));
+        p.take_notes(Notes::from([("20".into(), "why this?".into())]));
         p.show_only(Only::Marked);
         assert_eq!((picked(&p), p.at().1, p.note()), ("20", 1, "why this?".into()));
         assert!(p.rows().iter().any(|r| r.1.contains("why this?")));
         p.show_only(Only::All);
         p.end(false);
         assert!(p.jump(Kind::Marked, true) && picked(&p) == "20");
-        assert!(p.look_for("why THIS".into()) && picked(&p) == "20");
-        assert!(!p.look_for("nowhere to be seen".into()));
-        p.take(Answer::Found("nowhere to be seen".into(), vec!["33".into()]));
+        assert!(p.look_for("why THIS".into()).is_none() && picked(&p) == "20");
+        assert!(p.look_for("nowhere to be seen".into()).is_some());
+        p.take(Answer::Found { words: "nowhere to be seen".into(), ids: vec!["33".into()], all: true });
         assert_eq!(picked(&p), "33");
         p.show_only(Only::Marked);
         p.seek(Sought::Step("7".into()));
         assert_eq!((picked(&p), p.only), ("7", Only::All));
+    }
+
+    #[test]
+    fn many_like_steps_are_one_line() {
+        let tool = |i: usize| What::Tool {
+            server: "maps".into(),
+            name: if i.is_multiple_of(2) { "find".into() } else { "fetch".into() },
+            input: "{}".into(),
+            output: "".into(),
+            pictures: vec![],
+        };
+        let mut steps: Vec<_> = (0..20).map(|i| Step { status: Status::Done, ..step(i, tool(i)) }).collect();
+        steps.push(step(20, said(Who::Agent, "done")));
+        let mut p = page(1);
+        p.take(Answer::Part(Part::All { steps, turns: vec![], totals: Totals::default() }));
+        assert_eq!(p.at().1, 5);
+        p.end(true);
+        p.walk(false);
+        assert!(p.rows().iter().any(|r| r.1.contains("17 more like these")), "{:?}", p.rows());
+        p.seek(Sought::Step("9".into()));
+        assert_eq!((picked(&p), p.at().1), ("9", 21));
+        let mut q = page(1);
+        q.take(Answer::Part(Part::All { steps: p.steps.clone(), turns: vec![], totals: Totals::default() }));
+        (0..3).for_each(|_| q.walk(true));
+        assert!(q.open_fold() && q.at() == (4, 21) && !q.open_fold());
+    }
+
+    #[test]
+    fn it_stays_at_the_end_and_on_the_screen_when_the_size_changes() {
+        let on_screen = |p: &mut Page| p.rows().iter().any(|r| r.0);
+        let mut p = page(50);
+        p.end(true);
+        for (w, h) in [(40, 12), (90, 5), (60, 30)] {
+            p.place(w, h, 30, 0.0);
+            let lowest = p.lowest();
+            assert!(on_screen(&mut p) && p.top == lowest, "{w} {h}");
+        }
+        p.jump(Kind::Prompt, false);
+        for (w, h) in [(40, 12), (90, 5), (60, 30), (20, 3)] {
+            p.place(w, h, 0, 0.0);
+            assert!(on_screen(&mut p), "{w} {h}");
+        }
+        // with no step that fits, the place is kept
+        let at = picked(&p).to_owned();
+        p.show_only(Only::Marked);
+        assert!(p.step().is_none());
+        p.show_only(Only::All);
+        assert_eq!(picked(&p), at);
+    }
+
+    #[test]
+    fn an_open_step_that_comes_again() {
+        let long: String = (0..90).map(|i| format!("line {i}\n")).collect();
+        let ran = |text: &str| What::Ran {
+            command: "x".into(),
+            folder: String::new(),
+            about: String::new(),
+            exit: None,
+            output: Body::new(text, 200),
+            errors: Body::default(),
+            background: false,
+        };
+        let (to, asked) = std::sync::mpsc::channel();
+        let mut p = Page::new(1, Arc::default(), to, "", false.into());
+        p.place(80, 10, 0, 0.0);
+        let line = |at| vec![ct_trace::Source::Line { at, len: 1 }];
+        let one = Step { from: line(1), status: Status::Running, ..step(0, ran(&long)) };
+        let all = |s: &Step| Part::All { steps: vec![s.clone()], turns: vec![], totals: Totals::default() };
+        p.take(Answer::Part(all(&one)));
+        p.toggle();
+        let full = Step { what: ran(&long.repeat(3)), ..one.clone() };
+        p.take(Answer::Full(full.clone().into()));
+        p.scroll(1000);
+        p.follows = false;
+        // it comes again, cut, with its end
+        let done = Step { from: line(2), status: Status::Done, ..one };
+        p.take(Answer::Part(Part::More { from: 0, steps: vec![done], turns: vec![], totals: Totals::default() }));
+        assert!(!p.rows().is_empty());
+        assert_eq!(asked.try_iter().filter(|a| matches!(a, Ask::Full(_))).count(), 2);
+        // and an answer about the one before doesn't take its place
+        p.take(Answer::Full(full.into()));
+        assert_eq!(p.steps[0].status, Status::Done);
     }
 
     #[test]
@@ -1078,7 +1374,7 @@ mod tests {
         let mut steps = some(4);
         steps.push(step(4, what));
         p.take(Answer::Part(Part::All { steps, turns: vec![], totals: Totals::default() }));
-        assert!(p.look_for("line 33".into()) && picked(&p) == "4");
+        assert!(p.look_for("line 33".into()).is_none() && picked(&p) == "4");
         assert!(p.rows().iter().any(|r| r.1.contains("33")), "{:?}", p.rows());
     }
 

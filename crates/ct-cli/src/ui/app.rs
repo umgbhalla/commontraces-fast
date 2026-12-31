@@ -1,7 +1,6 @@
 //! What is on the screen, and what each key does. It reads no files: the threads in load.rs do.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -9,7 +8,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ct_trace::{Harness, Homes, SessionInfo, Status, What};
 
 use super::list::{List, Scope, Store, model, title};
-use super::load::{self, Answer, Ask, Msg};
+use super::load::{self, Answer, Ask, Msg, Pen};
+use super::notes::Change;
 use super::page::{Kind, Only, Page, Sought, State, pictures};
 use super::render::{Look, money, tokens, took, turn_line};
 use super::review::{Subject, origin};
@@ -40,8 +40,10 @@ pub struct App {
     colour: Colours,
     home: String,
     homes: Homes,
-    /// The folder of marks and notes.
-    notes: PathBuf,
+    /// To the thread that keeps the notes.
+    pen: Sender<Pen>,
+    /// The page and the step that a note is being written on.
+    note_on: Option<(u64, String)>,
     to: Sender<Msg>,
     pub store: Store,
     trouble: BTreeMap<&'static str, Vec<String>>,
@@ -60,7 +62,7 @@ impl App {
     #[must_use]
     pub fn new(
         homes: Homes,
-        notes: PathBuf,
+        pen: Sender<Pen>,
         home: &str,
         to: Sender<Msg>,
         size: (usize, usize),
@@ -71,7 +73,8 @@ impl App {
             colour,
             home: home.into(),
             homes,
-            notes,
+            pen,
+            note_on: None,
             to,
             store: Store::default(),
             trouble: BTreeMap::new(),
@@ -170,15 +173,24 @@ impl App {
                     _ => None,
                 });
                 let Some(p) = page else { return };
-                let is_part = matches!(*answer, Answer::Part(_));
-                if let Answer::Notes(n) = &*answer {
-                    self.store.mark(&p.info.id, n.len());
-                }
+                let is_part = matches!(*answer, Answer::Part(_) | Answer::Full(_));
                 if let Some(said) = p.take(*answer) {
                     self.note = Some(said);
                 }
                 if is_part {
                     p.learn(&self.store, crate::listing::now());
+                }
+            }
+            Msg::Noted(_, Err(why)) => self.note = Some(why),
+            Msg::Noted(session, Ok(notes)) => {
+                self.store.mark(&session, notes.len());
+                for s in &mut self.screens {
+                    if let Screen::Page(p) = s
+                        && p.info.id == session
+                        && !p.is_review
+                    {
+                        p.take_notes(notes.clone());
+                    }
                 }
             }
             Msg::Marks(marks) => self.store.marks(marks),
@@ -197,9 +209,10 @@ impl App {
     fn open(&mut self, info: &Arc<SessionInfo>) {
         self.tell_shown(false);
         self.pages += 1;
-        let ask = load::open(&self.homes, &self.notes, info, self.pages, &self.to);
+        let ask = load::open(&self.homes, info, self.pages, &self.to);
         let page = Page::new(self.pages, Arc::clone(info), ask, &self.home, self.colour);
         self.screens.push(Screen::Page(page.into()));
+        let _ = self.pen.send(Pen::Read(info.id.clone()));
     }
 
     fn tell_shown(&self, shown: bool) {
@@ -216,13 +229,17 @@ impl App {
                 std::thread::spawn(move || drop(steps));
             }
             self.tell_shown(true);
+            // it wasn't told what happened while it was covered
+            if let Some(Screen::Page(p)) = self.screens.last_mut() {
+                p.learn(&self.store, crate::listing::now());
+            }
         } else {
             self.ended = true;
         }
     }
 
     fn mouse(&mut self, kind: MouseEventKind, column: usize, row: usize) {
-        if self.help {
+        if self.help || self.typing.is_some() {
             return;
         }
         let left = self.left();
@@ -246,8 +263,7 @@ impl App {
                     return;
                 }
                 let before = p.at();
-                p.click(row);
-                if p.at() == before {
+                if p.click(row) && p.at() == before {
                     self.enter();
                 }
             }
@@ -332,18 +348,19 @@ impl App {
         let Some(Screen::Page(p)) = self.screens.last_mut() else { return };
         match what {
             Typing::Filter => {}
-            Typing::Note => p.write_note(text),
-            Typing::Words => {
-                if !p.look_for(text) {
-                    self.note = Some("nothing in this session has these words".into());
-                }
+            Typing::Note => {
+                let Some((_, step)) = self.note_on.take().filter(|n| n.0 == p.number) else { return };
+                let change = Change::Write(text.trim().to_owned());
+                let _ = self.pen.send(Pen::Change(p.info.id.clone(), step, change));
             }
+            Typing::Words => self.note = p.look_for(text).map(str::to_owned),
         }
     }
 
     fn list_key(&mut self, code: KeyCode) {
         let deep = self.screens.len() > 1;
         let Some(Screen::List(l)) = self.screens.last_mut() else { return };
+        l.refresh(&self.store);
         match code {
             KeyCode::Down | KeyCode::Char('j') => l.step(1),
             KeyCode::Up | KeyCode::Char('k') => l.step(-1),
@@ -419,7 +436,9 @@ impl App {
         }
         facts.extend(n.cost.or(info.cost).map(money));
         let number = self.pages + 1;
+        let (ask, page) = std::sync::mpsc::channel();
         let subject = Subject {
+            page,
             turns: p.turns.clone(),
             notes: p.notes.clone(),
             info: Arc::clone(&info),
@@ -431,7 +450,7 @@ impl App {
         p.ask(Ask::Review(number, subject.into()));
         self.pages = number;
         self.tell_shown(false);
-        let mut page = Page::new(number, info, std::sync::mpsc::channel().0, &self.home, self.colour);
+        let mut page = Page::new(number, info, ask, &self.home, self.colour);
         page.is_review = true;
         page.follows = false;
         self.screens.push(Screen::Page(page.into()));
@@ -512,7 +531,11 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => p.end(true),
             KeyCode::Char('J') => p.go_turn(p.turn() + 1),
             KeyCode::Char('K') => p.go_turn(p.turn().saturating_sub(1)),
-            KeyCode::Char('o') => p.toggle(),
+            KeyCode::Char('o') => {
+                if !p.open_fold() {
+                    p.toggle();
+                }
+            }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
             KeyCode::Char('r') => p.ask_raw(),
             KeyCode::Char('.') => p.toggle_everything(),
@@ -523,8 +546,17 @@ impl App {
             KeyCode::Char('s') => self.agents_of_picked(),
             KeyCode::Char('u') => self.up(),
             KeyCode::Char('v') => self.review(),
-            KeyCode::Char('m') if !p.is_review => p.mark(),
-            KeyCode::Char('c') if !p.is_review => self.typing = Some((Typing::Note, p.note())),
+            KeyCode::Char('m') if !p.is_review => {
+                if let Some(s) = p.step() {
+                    let _ = self.pen.send(Pen::Change(p.info.id.clone(), s.id.clone(), Change::Mark));
+                }
+            }
+            KeyCode::Char('c') if !p.is_review => {
+                if let Some(s) = p.step() {
+                    self.note_on = Some((p.number, s.id.clone()));
+                    self.typing = Some((Typing::Note, p.note()));
+                }
+            }
             KeyCode::Char(c @ '0'..='7') => {
                 if let Some(only) = Only::of(c) {
                     p.show_only(only);
@@ -547,6 +579,16 @@ impl App {
 
     /// Open what is picked: a session, an agent, or more of a step.
     fn enter(&mut self) {
+        // what was typed or listed since the last frame counts
+        if let Some(Screen::List(l)) = self.screens.last_mut() {
+            l.refresh(&self.store);
+        }
+        if let Some(Screen::Page(p)) = self.screens.last_mut()
+            && !p.is_raw()
+            && p.open_fold()
+        {
+            return;
+        }
         if let Some((session, step)) = self.open_page().and_then(Page::step).and_then(|s| origin(&s.id))
             && self.open_page().is_some_and(|p| p.is_review && !p.is_raw())
         {
@@ -738,7 +780,8 @@ impl App {
             _ => &mut t,
         };
         if self.size.0 >= 100 {
-            if let Some(start) = s.started {
+            // a review says it on its page
+            if let Some(start) = s.started.filter(|_| !p.is_review) {
                 // the time it was at work, not the days it lay open
                 let worked: f64 = p.turns.iter().filter_map(|t| t.took).sum();
                 let end = if status == Status::Running { now } else { s.updated };
