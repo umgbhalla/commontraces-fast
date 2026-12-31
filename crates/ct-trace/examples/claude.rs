@@ -28,6 +28,7 @@ fn main() {
     let mut all: Vec<&SessionInfo> = sessions.iter().filter(|s| agents || s.agent.is_none()).collect();
     all.sort_by_key(|s| std::cmp::Reverse(s.bytes));
     let (mut kinds, mut unknown, mut failed) = (BTreeMap::new(), BTreeMap::new(), 0);
+    let mut ran = BTreeMap::new();
     let (mut full, mut wrong) = ([0usize; 2], BTreeMap::new());
     let (mut bytes, mut total) = (0, 0.0);
     for (i, s) in all.iter().enumerate() {
@@ -52,6 +53,13 @@ fn main() {
         for step in &steps {
             *kinds.entry(kind(step)).or_insert(0usize) += 1;
         }
+        for step in &steps {
+            if let What::Ran { output, errors, .. } = &step.what {
+                let silent = output.is_empty() && errors.is_empty();
+                *ran.entry(format!("silent {silent}, records {}, {:?}", step.from.len(), step.status))
+                    .or_insert(0usize) += 1;
+            }
+        }
         for (k, n) in t.unknown() {
             *unknown.entry(k).or_insert(0) += n;
         }
@@ -66,9 +74,7 @@ fn main() {
         }
         for step in steps.iter().filter(|s| !matches!(s.what, What::Bookkeeping { .. })).step_by(steps.len() / 20 + 1) {
             // a step without anything left out is the same when it is read again
-            let whole = !format!("{:?}", step.what)
-                .split("cut: ")
-                .any(|t| t.starts_with(|c: char| c.is_ascii_digit() && c != '0'));
+            let whole = !format!("{:?}", step.what).split("cut: ").any(|t| !t.starts_with(['0', 'f']));
             let right = t.full(step).is_ok_and(|f| f.id == step.id && (!whole || f.what == step.what));
             full[usize::from(right)] += 1;
             if !right {
@@ -81,6 +87,7 @@ fn main() {
     let mut kinds: Vec<_> = kinds.into_iter().collect();
     kinds.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     kinds.iter().for_each(|(k, n)| println!("{n:8} {k}"));
+    println!("ran: {ran:#?}");
     println!("unknown: {unknown:?}");
 }
 

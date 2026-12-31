@@ -229,9 +229,11 @@ impl Trace for Session {
         let found = built.steps.into_iter().find(|s| s.id == step.id);
         let mut found = found.ok_or("the record isn't there any more")?;
         (found.status, found.aside) = (step.status, step.aside);
-        if let (What::Plan { items, .. }, What::Plan { items: kept, .. }) = (&mut found.what, &step.what) {
-            // it came of all the steps before it
-            items.clone_from(kept);
+        // these come of the steps before it, which weren't read again
+        match (&mut found.what, &step.what) {
+            (What::Plan { items, .. }, What::Plan { items: kept, .. }) => items.clone_from(kept),
+            (What::Agent { sessions, .. }, What::Agent { sessions: kept, .. }) => sessions.clone_from(kept),
+            _ => {}
         }
         if let Some(text) = aside {
             let text = Body { head: text?, ..Body::default() };

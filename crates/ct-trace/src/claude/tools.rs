@@ -148,6 +148,10 @@ pub fn result(name: &str, what: &mut What, got: Outcome, session: &str) -> Statu
             if output.is_empty() && errors.is_empty() {
                 *output = Body::from(s(more, "returnCodeInterpretation"));
             }
+            if yes(more, "asyncDispatched") && !got.error {
+                // what came of it is told later, in the result of another call
+                return Status::Unknown;
+            }
         }
         What::Edited { files, said } => {
             if !got.files.is_empty() {

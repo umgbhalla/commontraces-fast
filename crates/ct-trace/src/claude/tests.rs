@@ -430,6 +430,25 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
+fn a_session_is_at_work_when_its_process_says_so() {
+    let home = Home::new();
+    home.session(&[prompt(1, 0, "go"), call(2, 1, "t1", "Bash", json!({"command": "sleep"}))]);
+    let at_work = |pid: u32, status: &str| {
+        let v = json!({"pid": pid, "sessionId": ID, "status": status, "name": "a name", "nameSource": "auto"});
+        home.put(&format!("sessions/{pid}.json"), &v.to_string());
+        let s = list(&home.homes()).sessions.remove(0);
+        (s.status, s.title, s.named)
+    };
+    // no process has a number that high
+    assert_eq!(at_work(2_000_000_000, "busy"), (Status::Unknown, "go".into(), false));
+    let pid = std::process::id();
+    assert_eq!(at_work(pid, "idle"), (Status::Unknown, "a name".into(), false));
+    assert_eq!(at_work(pid, "busy").0, Status::Running);
+    let (steps, turns) = all(home.open().as_mut());
+    assert_eq!((steps[1].status, turns[0].status), (Status::Running, Status::Running));
+}
+
+#[test]
 fn only_an_agent_speaks_as_the_agent() {
     let (steps, _) = steps(&[
         row("user", 1, 0, json!({"turnOrigin": "sdk", "message": {"content": "from a program"}})),

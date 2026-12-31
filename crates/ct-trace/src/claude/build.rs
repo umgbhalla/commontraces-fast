@@ -29,6 +29,8 @@ pub struct Builder {
     calls: HashMap<String, Open>,
     /// REPL calls by the number they were given.
     evals: HashMap<u64, usize>,
+    /// The agents that were started, by name and by id, to know whom a message is for.
+    agents: HashMap<String, String>,
     /// The harness's list of things to do, by id.
     todo: Vec<(String, String, Status)>,
     used: HashMap<u64, Usage>,
@@ -229,6 +231,16 @@ impl Builder {
         }
         step.took = took.or_else(|| when.zip(step.started).map(|(b, a)| (b - a).max(0.0)));
         step.status = tools::result(&name, &mut step.what, got, &self.session);
+        if let What::Agent { verb, name, sessions, .. } = &mut step.what {
+            match sessions.first() {
+                Some(id) if verb == "started" => {
+                    let own = id.rsplit('/').next().unwrap_or(id).to_string();
+                    self.agents.extend([(own, id.clone()), (name.clone(), id.clone())]);
+                }
+                None => sessions.extend(self.agents.get(name).cloned()),
+                Some(_) => {}
+            }
+        }
         if let What::Plan { items, .. } = &mut step.what
             && name.starts_with("Task")
         {
