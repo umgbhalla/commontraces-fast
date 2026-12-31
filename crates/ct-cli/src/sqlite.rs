@@ -223,6 +223,17 @@ impl Harness {
         }
     }
 
+    /// The sessions in a database, as quickly as they can be told: without measuring them. The size is 0, and the
+    /// folder is given where the harness keeps it beside the title.
+    pub fn quick_sessions(self, path: &Path) -> Result<Vec<(Listed, Option<String>)>> {
+        let all = match self {
+            Harness::OpenCode => return opencode_quick(path),
+            Harness::Goose => return goose_quick(path),
+            _ => self.sessions(path, false)?,
+        };
+        Ok(all.into_iter().map(|l| (l, None)).collect())
+    }
+
     /// One session's messages, and its model.
     pub fn read(self, path: &Path, id: &str) -> Result<Read> {
         let db = open(path)?;
@@ -285,6 +296,98 @@ fn opencode_sessions(path: &Path, include_sub: bool) -> Result<Vec<Listed>> {
         let mut size = HashMap::new();
         sizes(&db, "part", "data", &mut size)?;
         read("session", &size)?;
+    }
+    Ok(out)
+}
+
+/// The sessions that have something in one of these tables. Where a table has an index by session, one row of it is
+/// read for each session; elsewhere every row's start is.
+fn not_empty(db: &Connection, tables: &[(&str, &str)]) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    for (table, column) in tables {
+        let indexed: bool = db.query_row(
+            "select exists(select 1 from pragma_index_list(?1) l
+             where (select name from pragma_index_info(l.name) where seqno = 0) = 'session_id' and l.partial = 0)",
+            [table],
+            |r| r.get(0),
+        )?;
+        // jump from each session in the index to the next one
+        let sql = if indexed {
+            format!(
+                "with recursive s(id) as (select min(session_id) from {table} union all
+                 select (select min(session_id) from {table} where session_id > s.id) from s where s.id is not null)
+                 select id from s where id is not null
+                 and exists(select 1 from {table} where session_id = s.id and {column} <> '')"
+            )
+        } else {
+            format!("select distinct session_id from {table} where {column} <> ''")
+        };
+        let mut q = db.prepare(&sql)?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            out.insert(text(r, 0)?.unwrap_or_default());
+        }
+    }
+    Ok(out)
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = "select exists(select 1 from pragma_table_info(?1) where name = ?2)";
+    Ok(db.query_row(sql, [table, column], |r| r.get(0))?)
+}
+
+fn opencode_quick(path: &Path) -> Result<Vec<(Listed, Option<String>)>> {
+    let db = open(path)?;
+    let t = tables(&db)?;
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    let mut newer = vec![("session_message", "data")];
+    if t.contains("session_part") {
+        newer.push(("session_part", "data"));
+    }
+    for (table, needs, holds) in [
+        ("session_v2", ["session_v2", "session_message", "session_message"], newer),
+        ("session", ["session", "message", "part"], vec![("part", "data")]),
+    ] {
+        if !has_all(&t, &needs) {
+            continue;
+        }
+        let full = not_empty(&db, &holds)?;
+        let folder = if has_column(&db, table, "directory")? { "directory" } else { "null" };
+        let mut q = db.prepare(&format!("select id, title, time_updated, parent_id, {folder} from {table}"))?;
+        let mut rows = q.query([])?;
+        let mut here = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id = text(r, 0)?.unwrap_or_default();
+            let sub = text(r, 3)?.is_some_and(|p| !p.is_empty());
+            if !seen.contains(&id) && !sub && full.contains(&id) {
+                let (mtime, title) = (time(r.get_ref(2)?), text(r, 1)?.unwrap_or_default());
+                let folder = text(r, 4)?.filter(|f| !f.is_empty());
+                out.push((Listed { mtime, id: id.clone(), title, size: 0 }, folder));
+            }
+            here.push(id);
+        }
+        seen.extend(here);
+    }
+    Ok(out)
+}
+
+fn goose_quick(path: &Path) -> Result<Vec<(Listed, Option<String>)>> {
+    let db = open(path)?;
+    let full = not_empty(&db, &[("messages", "content_json")])?;
+    let folder = if has_column(&db, "sessions", "working_dir")? { "working_dir" } else { "null" };
+    let mut q = db.prepare(&format!("select id, name, updated_at, session_type, {folder} from sessions"))?;
+    let mut rows = q.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id = text(r, 0)?.unwrap_or_default();
+        let sub = matches!(text(r, 3)?.as_deref(), Some("sub_agent" | "hidden"));
+        if !sub && full.contains(&id) {
+            let folder = text(r, 4)?.filter(|f| !f.is_empty());
+            out.push((
+                Listed { mtime: time(r.get_ref(2)?), id, title: text(r, 1)?.unwrap_or_default(), size: 0 },
+                folder,
+            ));
+        }
     }
     Ok(out)
 }

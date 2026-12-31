@@ -9,6 +9,7 @@ use ct_core::scan::Raw;
 use ct_core::view::{Event, Format, Kind};
 use memchr::{memchr, memchr_iter, memrchr};
 
+use super::catalog::Stamp;
 use crate::sqlite;
 
 /// What is read at once.
@@ -57,6 +58,8 @@ pub struct Session {
     body: Body,
     /// Where its last whole row ends.
     pub size: u64,
+    /// The file as it was when it was opened. None for a database.
+    pub stamp: Option<Stamp>,
 }
 
 #[cfg(unix)]
@@ -134,14 +137,15 @@ impl Session {
             let harness = sqlite::Harness::of(at).ok_or("It is a database, and not one ct knows")?;
             let mut rows = Vec::new();
             harness.rows(at, id, |r| rows.push((r.format, r.role, r.data))).map_err(|e| words(&e))?;
-            return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows) });
+            return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows), stamp: None });
         }
         let file = File::open(at).map_err(|e| words(&e))?;
-        let len = file.metadata().map_err(|e| words(&e))?.len();
-        Self::of_file(file, len).map_err(|e| words(&e))
+        let stamp = Stamp::of(&file.metadata().map_err(|e| words(&e))?);
+        Self::of_file(file, stamp).map_err(|e| words(&e))
     }
 
-    fn of_file(file: File, len: u64) -> std::io::Result<Session> {
+    fn of_file(file: File, stamp: Stamp) -> std::io::Result<Session> {
+        let len = stamp.size;
         let head = read(&file, 0, len.min(CHUNK))?;
         let found = head.split(|b| *b == b'\n').take(50).filter_map(Format::of_line).min();
         // One line, or a first line that isn't JSON by itself: maybe all of it is one document.
@@ -153,7 +157,7 @@ impl Session {
             let all = read(&file, 0, len)?;
             if let Some((format, places)) = Some(&all).filter(|all| whole(all)).and_then(|a| Format::of_document(a)) {
                 let rows: Vec<_> = places.into_iter().map(|p| (format, String::new(), all[p].to_vec())).collect();
-                return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows) });
+                return Ok(Session { size: rows.len() as u64, body: Body::Rows(rows), stamp: Some(stamp) });
             }
         }
         // the end of the last whole line
@@ -165,7 +169,7 @@ impl Session {
                 tail.split(|b| *b == b'\n').filter_map(Format::of_line).min().unwrap_or(Format::OpenAi)
             }
         };
-        Ok(Session { body: Body::File { file, format }, size })
+        Ok(Session { body: Body::File { file, format }, size, stamp: Some(stamp) })
     }
 
     /// The last rows.

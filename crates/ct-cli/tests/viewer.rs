@@ -332,5 +332,82 @@ fn stops_on_a_signal_and_without_a_terminal() {
     v.ends();
     let out = Command::new(env!("CARGO_BIN_EXE_ct")).env("HOME", home.path()).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none(), "ct wrote something");
+    let wrote: Vec<_> = walk(home.path()).into_iter().filter(|p| p.is_file()).collect();
+    let own = home.path().join(".cache/commontraces-ct");
+    assert!(!wrote.is_empty() && wrote.iter().all(|p| p.starts_with(&own)), "{wrote:?}");
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// A database that nobody can read for now holds back nothing but its own sessions, and the list says so.
+#[test]
+fn a_stuck_database_holds_back_nothing_else() {
+    let home = tempfile::tempdir().unwrap();
+    for n in 0..50 {
+        put(
+            home.path(),
+            &format!("s{n}.jsonl"),
+            &user(&format!("task number {n}{}", " and more".repeat(20)), "/w/x"),
+            n * 60,
+        );
+    }
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "create table session (id text primary key, parent_id text, title text, time_updated integer, directory text);
+         create table message (id text primary key, session_id text, data text);
+         create table part (id text primary key, message_id text, session_id text, data text);
+         insert into session values ('a', null, 'From the database', 4000000000000, '/w');
+         insert into part values ('1', 'm', 'a', '{}');
+         begin exclusive;",
+    )
+    .unwrap();
+    let began = Instant::now();
+    let mut v = Viewer::start(home.path(), 120, 40);
+    let s = v.until("the files", |s| s.contains("still reading opencode") && s.contains("task number 30"));
+    assert!(s.starts_with(" 50 sessions so far") && began.elapsed() < Duration::from_secs(3), "{s}");
+    db.execute_batch("commit").unwrap();
+    let s = v.has("From the database");
+    assert!(s.starts_with(" 51 sessions "), "{s}");
+    v.until("all read", |s| !s.contains("still reading"));
+    v.keys("q");
+    v.ends();
+}
+
+/// The second start shows what is there now, not what was there the first time.
+#[test]
+fn a_second_start_shows_what_is_there_now() {
+    let home = tempfile::tempdir().unwrap();
+    let name = |n: u64| format!("s{n}.jsonl");
+    let task = |n: u64, what: &str| user(&format!("{what} number {n}{}", " and more".repeat(20)), "/w/x");
+    for n in 0..30 {
+        put(home.path(), &name(n), &task(n, "task"), n * 60 + 60);
+    }
+    let mut v = Viewer::start(home.path(), 160, 40);
+    v.has("task number 29");
+    v.until("all titles", |s| !s.contains("reading titles"));
+    v.keys("q");
+    v.ends();
+    assert!(home.path().join(".cache/commontraces-ct/sessions.list").is_file());
+    std::fs::remove_file(home.path().join(".claude/projects/p").join(name(3))).unwrap();
+    put(home.path(), &name(4), &task(4, "changed"), 1);
+    put(home.path(), &name(99), &task(99, "new"), 30);
+    let mut v = Viewer::start(home.path(), 160, 40);
+    let s = v.has(" 30 sessions");
+    assert!(!s.contains("task number 3 ") && s.contains("task number 5 "), "{s}");
+    let s = v.until("titles", |s| s.contains("changed number 4") && s.contains("new number 99"));
+    assert!(s.find("changed number 4") < s.find("new number 99") && s.find("new number 99") < s.find("task number 0"));
+    v.keys("q");
+    v.ends();
 }

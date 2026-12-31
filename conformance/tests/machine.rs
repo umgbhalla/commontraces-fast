@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use ct_cli::env::Env;
+use ct_cli::viewer::tree::{Found, Tree};
 use ct_cli::{folders, sources, sqlite};
 use ct_core::json::{self, Value};
 use ct_core::{convert, dict, pictures, trace};
@@ -53,6 +54,21 @@ fn answer(env: &Env, op: &str, args: &[Value]) -> Result<Value, String> {
                     "no source holds {}",
                     s.path
                 );
+            }
+            if !sub {
+                // the viewer's way of finding them, which doesn't measure databases
+                let mut tree = Tree::new(sources::sources(env));
+                tree.check_dirs(|_| {});
+                let mut out = Found::default();
+                for d in tree.stale_databases(&mut out) {
+                    let how = tree.sources[usize::from(d.source)].database.unwrap();
+                    let listing = how.quick_sessions(Path::new(&*d.path)).map_err(|e| e.to_string());
+                    tree.listed(d, listing, std::time::Duration::ZERO, &mut out);
+                }
+                let mut quick: Vec<_> = tree.names().into_iter().map(|(h, n)| (h, n.to_string())).collect();
+                let mut full: Vec<_> = found.sessions.iter().map(|s| (s.harness, s.path.clone())).collect();
+                (quick.sort(), full.sort());
+                assert_eq!(quick, full);
             }
             assert!(found.sessions.is_sorted_by(|a, b| a.modified >= b.modified));
             let mut all: Vec<_> =

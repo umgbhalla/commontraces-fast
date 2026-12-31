@@ -9,7 +9,7 @@ use super::list::{List, agent};
 use super::pane::{Area, Pane};
 use super::term::Frame;
 use super::text::{Style, Text};
-use super::work::{Msg, Unread};
+use super::work::{Ask, Msg};
 use crate::env::Env;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,13 +26,16 @@ pub struct App {
     focus: Focus,
     typing: bool,
     help: bool,
-    all_found: bool,
+    /// Whether what the list shows has been checked, at least the newest of it.
+    trusted: bool,
+    /// Whether every file and folder has been checked, and whether there was a catalog to start from.
+    checked: bool,
+    first_run: bool,
+    waiting: Vec<&'static str>,
     skipped: Vec<String>,
     /// Said at the bottom until the next key.
     note: Option<String>,
     pub ended: bool,
-    /// Sessions whose folder and title are to be read, newest first.
-    pub unread: Vec<Unread>,
 }
 
 /// Where things are on the screen.
@@ -80,18 +83,20 @@ impl App {
             focus: Focus::List,
             typing: false,
             help: false,
-            all_found: false,
+            trusted: false,
+            checked: false,
+            first_run: false,
+            waiting: vec![],
             skipped: vec![],
             note: None,
             ended: false,
-            unread: vec![],
         }
     }
 
-    /// Whether every place has been looked in.
+    /// Whether everything that the first screen shows has been checked.
     #[must_use]
-    pub fn all_found(&self) -> bool {
-        self.all_found
+    pub fn is_checked(&self) -> bool {
+        self.checked
     }
 
     fn wide(&self) -> bool {
@@ -124,27 +129,30 @@ impl App {
                 self.mouse(m.kind, column, row);
             }
             Msg::Input(_) => {}
-            Msg::Found(found) => self.unread.extend(self.list.add(found)),
-            Msg::AllFound(skipped) => (self.all_found, self.skipped) = (true, skipped),
+            Msg::Catalog(c) => self.list.start(c),
+            Msg::NoCatalog => (self.first_run, self.trusted) = (true, true),
+            Msg::Newest => self.trusted = true,
+            Msg::Changes(changes) => self.list.change(changes),
+            Msg::Checked => (self.checked, self.trusted) = (true, true),
+            Msg::Waiting(waiting) => self.waiting = waiting,
+            Msg::Skipped(skipped) => self.skipped = skipped,
             Msg::Labels(labels) => self.list.label(labels),
             Msg::Read(turn, answer) => self.pane.answer(turn, answer),
             Msg::Stop => self.ended = true,
         }
-        // Side by side, the reader shows what is picked.
-        if self.wide() || self.focus == Focus::Reader {
-            self.open_picked();
-        }
     }
 
+    /// Side by side, the reader shows what is picked.
     fn open_picked(&mut self) {
-        if self.focus == Focus::Reader && self.pane.name.is_some() {
+        let asked = self.focus == Focus::Reader;
+        if !self.trusted || (asked && self.pane.name.is_some()) || !(asked || self.wide()) {
             return; // what is being read stays, whatever the list does
         }
         match self.list.picked() {
-            Some((name, _)) if self.pane.name.as_ref() == Some(name) => {}
+            Some((name, _)) if self.pane.name.as_ref() == Some(&name) => {}
             Some((name, harness)) => {
-                let name = Arc::clone(name);
                 self.pane.open(&name, agent(harness));
+                self.pane.asks.push(Ask::Near(self.list.near()));
             }
             None if self.pane.name.is_some() => self.pane.close(),
             None => {}
@@ -155,6 +163,7 @@ impl App {
         if self.help {
             return;
         }
+        self.list.refresh();
         let layout = self.layout();
         let inside = |a: &Area| (a.column..a.column + a.width).contains(&column);
         let on_list = layout.list.is_some_and(|a| inside(&a));
@@ -179,6 +188,7 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        self.list.refresh();
         self.note = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -261,7 +271,7 @@ impl App {
             self.focus = Focus::List;
             return;
         };
-        if self.pane.name.as_ref() != Some(picked) {
+        if self.pane.name.as_ref() != Some(&picked) {
             self.pane.close();
         }
         self.focus = Focus::Reader;
@@ -273,6 +283,8 @@ impl App {
 
     /// The screen as it is now. now is in Unix seconds.
     pub fn frame(&mut self, now: f64) -> Frame {
+        self.list.refresh();
+        self.open_picked();
         let (columns, rows) = self.size;
         let layout = self.layout();
         let mut f = Frame { size: self.size, slots: Vec::with_capacity(rows * 3) };
@@ -306,16 +318,27 @@ impl App {
         let (all, shown) = (self.list.len(), self.list.count_shown());
         let mut t = Text::of(Style::PLAIN, " ");
         t.add(Style::BOLD, &format!("{} session{}", commas(all as u64), if all == 1 { "" } else { "s" }));
-        if !self.all_found {
-            t.add(Style::DIM, " so far");
+        match () {
+            () if self.checked && self.waiting.is_empty() => {}
+            () if self.checked || self.first_run => {
+                t.add(Style::DIM, " so far");
+            }
+            () => {
+                t.add(Style::DIM, "   checking");
+            }
+        }
+        if !self.waiting.is_empty() {
+            let mut names: Vec<&str> = self.waiting.iter().map(|w| agent(w)).collect();
+            names.dedup();
+            t.add(Style::DIM, &format!(", still reading {}", names.join(", ")));
         }
         if self.typing || !self.list.filter.is_empty() {
             t.add(Style::DIM, "   filter: ").add(Style::ACCENT, &self.list.filter);
             t.add(Style::ACCENT, if self.typing { "_" } else { "" });
             t.add(Style::DIM, &format!("   {} fit", commas(shown as u64)));
         }
-        if self.all_found && self.list.read < all {
-            t.add(Style::DIM, &format!("   reading titles, {} left", commas((all - self.list.read) as u64)));
+        if self.checked && self.list.left() > 0 {
+            t.add(Style::DIM, &format!("   reading titles, {} left", commas(self.list.left() as u64)));
         }
         if !self.skipped.is_empty() {
             let n = self.skipped.len();
@@ -344,11 +367,15 @@ impl App {
 
     fn show_list(&self, f: &mut Frame, a: Area, now: f64) {
         let has_focus = self.focus == Focus::List;
-        let mut rows = self.list.rows(now, a.width, a.column, has_focus, self.colour);
+        let mut rows = vec![];
+        if self.trusted {
+            rows = self.list.rows(now, a.width, a.column, has_focus, self.colour);
+        }
         if rows.is_empty() {
             let why = match () {
+                () if !self.trusted => " checking the sessions there were last time",
                 () if !self.list.is_empty() => " No session fits the filter.",
-                () if self.all_found => " No agent sessions were found on this machine.",
+                () if self.checked && self.waiting.is_empty() => " No agent sessions were found on this machine.",
                 () => " looking for sessions",
             };
             rows.push(Text::of(Style::DIM, why).cut(a.width).line(a.column, self.colour));
@@ -379,6 +406,85 @@ impl App {
                 t.add(Style::PLAIN, "  ").add_cell(Style::BOLD, key, 16).add(Style::PLAIN, what);
             }
             f.put(ABOVE + i, 0, columns, t.cut(columns).line(0, self.colour));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::catalog::{Catalog, Row, Stamp, bytes};
+    use super::super::session::{Label, Title};
+    use super::super::tree::Change;
+    use super::*;
+
+    fn row(n: i64, title: &str) -> Row {
+        let label = Label { folder: Some("/w".into()), title: Title::Text(title.into()) };
+        let stamp = Stamp { mtime: (1000 - n) * 1_000_000_000, size: 300, ..Stamp::default() };
+        Row { name: format!("/s/{n}.jsonl").into(), source: 9, stamp, in_database: false, label }
+    }
+
+    fn text(f: &Frame) -> String {
+        f.slots.iter().map(|s| format!("{}\n", s.bytes)).collect()
+    }
+
+    /// When the check takes too long, the newest are shown as soon as they are checked, and the header says that the
+    /// rest is being checked. What the check finds doesn't move what is picked.
+    #[test]
+    fn a_late_check() {
+        let env = Env::of("/home/m", &[("NO_COLOR", "1")]);
+        let mut app = App::new(&env, (90, 20));
+        let rows: Vec<Row> = (0..40).map(|n| row(n, &format!("title {n}."))).collect();
+        let all = bytes(1, "/home/m", |_| "codex", &rows.iter().collect::<Vec<_>>(), &[], &[]).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), all).unwrap();
+        app.handle(Msg::Catalog(Catalog::load(path.path(), 1).unwrap().into()));
+        // nothing that hasn't been looked at is shown
+        let s = text(&app.frame(1000.0));
+        assert!(s.contains("checking") && !s.contains("title 0."), "{s}");
+        app.handle(Msg::Changes(vec![Change::Gone(Arc::clone(&rows[1].name))]));
+        app.handle(Msg::Newest);
+        let s = text(&app.frame(1000.0));
+        assert!(s.contains("39 sessions") && s.contains("checking") && s.contains("title 0."), "{s}");
+        assert!(!s.contains("title 1."), "{s}");
+        for _ in 0..3 {
+            app.key(KeyEvent::from(KeyCode::Down));
+        }
+        assert_eq!(app.list.picked().unwrap().0, rows[4].name);
+        let new: Vec<Change> = (0..5).map(|n| Change::Now(row(-10 - n, "late"))).collect();
+        app.handle(Msg::Changes(new));
+        app.handle(Msg::Changes(vec![Change::Gone(Arc::clone(&rows[2].name))]));
+        app.handle(Msg::Checked);
+        let s = text(&app.frame(1000.0));
+        assert!(s.contains("43 sessions") && !s.contains("checking") && s.contains("late"), "{s}");
+        assert_eq!(app.list.picked().unwrap().0, rows[4].name);
+        // when it goes, the one in its place is picked
+        app.handle(Msg::Changes(vec![Change::Gone(Arc::clone(&rows[4].name))]));
+        app.frame(1000.0);
+        assert_eq!(app.list.picked().unwrap().0, rows[5].name);
+    }
+
+    /// The catalog and what is newer are filtered and ordered as one list.
+    #[test]
+    fn one_order_and_one_filter() {
+        let env = Env::of("/home/m", &[]);
+        let rows: Vec<Row> = (0..300).map(|n| row(n, &format!("T{} Word{}", n % 7, n % 11))).collect();
+        let all = bytes(1, "/home/m", |_| "codex", &rows.iter().step_by(2).collect::<Vec<_>>(), &[], &[]).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), all).unwrap();
+        let mut list = List::new(&env);
+        list.start(Catalog::load(path.path(), 1).unwrap().into());
+        list.change(rows.iter().skip(1).step_by(2).cloned().map(Change::Now).collect());
+        list.place(1000);
+        list.refresh();
+        for filter in ["", "word3", "t2 WORD5", "w t1 codex", "codex /w", "none", "\n"] {
+            list.set_filter(filter.into());
+            let words: Vec<String> = filter.to_lowercase().split_whitespace().map(str::to_owned).collect();
+            let fits = |r: &&Row| {
+                let Title::Text(t) = &r.label.title else { return false };
+                words.iter().all(|w| format!("codex /w {t}").to_lowercase().contains(w.as_str()))
+            };
+            let want: Vec<_> = rows.iter().filter(fits).map(|r| Arc::clone(&r.name)).collect();
+            assert_eq!(list.names(), want, "{filter:?}");
         }
     }
 }

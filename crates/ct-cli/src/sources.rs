@@ -82,7 +82,67 @@ pub fn sources(env: &Env) -> Vec<Source> {
     out
 }
 
+/// A file this small has no session in it.
+pub const SMALLEST: u64 = 200;
+
+/// What one folder holds of a source: sessions' files, and folders to look in with how far into the pattern each is.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<(PathBuf, u8)>,
+}
+
 impl Source {
+    /// Look in one folder, and not below it. part is how far into the pattern the folder is: 0 for the base.
+    #[must_use]
+    pub fn look(&self, dir: &Path, part: u8, include_sub: bool) -> Look {
+        let mut out = Look::default();
+        let parts: Vec<&str> = self.pattern.split('/').skip(part.into()).collect();
+        let Some(&first) = parts.first() else { return out };
+        if !first.contains('*') {
+            let next = dir.join(first);
+            if parts.len() > 1 {
+                out.dirs.push((next, part + 1));
+            } else {
+                out.files.push(next);
+            }
+            return out;
+        }
+        let deep = first == "**";
+        let last = if deep { &parts[1..] } else { &parts[..] };
+        let Ok(entries) = std::fs::read_dir(dir) else { return out };
+        for e in entries.flatten() {
+            let (name, path) = (e.file_name(), e.path());
+            let name = name.to_string_lossy();
+            let Ok(kind) = e.file_type() else { continue };
+            if !(kind.is_dir() || (kind.is_symlink() && path.is_dir())) {
+                if last.len() == 1 && named(&name, last[0]) && (include_sub || !is_sub(&path)) {
+                    out.files.push(path);
+                }
+                continue;
+            }
+            // what Claude Code keeps beside a session, by the thousand
+            let other = self.harness == "claude-code" && name == "tool-results";
+            if name.starts_with('.') || other || (!include_sub && name == "subagents") || !(deep || named(&name, first))
+            {
+                continue;
+            }
+            if kind.is_symlink() && self.leads_back(dir, &path) {
+                continue;
+            }
+            out.dirs.push((path, if deep { part } else { part + 1 }));
+        }
+        out
+    }
+
+    /// Whether a linked folder in dir is one that dir is in, by its own path or through the links on the way to it.
+    fn leads_back(&self, dir: &Path, link: &Path) -> bool {
+        let Ok(real) = std::fs::canonicalize(link) else { return true };
+        let linked = |p: &&Path| p.is_symlink() && std::fs::canonicalize(p).is_ok_and(|r| r == real);
+        std::fs::canonicalize(dir).is_ok_and(|here| here.starts_with(&real))
+            || dir.ancestors().take_while(|p| *p != self.base).any(|p| linked(&p))
+    }
+
     /// The files here now, in no particular order.
     #[must_use]
     pub fn files(&self, include_sub: bool) -> Vec<PathBuf> {
@@ -128,7 +188,7 @@ impl Source {
                 .collect());
         }
         let Ok(at) = std::fs::metadata(path) else { return Ok(Vec::new()) };
-        if !at.is_file() || at.len() <= 200 {
+        if !at.is_file() || at.len() <= SMALLEST {
             return Ok(Vec::new());
         }
         let modified = sqlite::mtime(&at);
@@ -215,51 +275,35 @@ pub struct Discovered {
     pub skipped: Vec<String>,
 }
 
-/// Every session on this machine.
+/// Every session on this machine. Each place is looked in on a thread of its own.
 #[must_use]
 pub fn discover(env: &Env, include_sub: bool) -> Discovered {
-    let all = std::sync::Mutex::new(Vec::new());
-    let skipped = discover_each(env, include_sub, |found| {
-        all.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(found);
-    });
-    let mut sessions = all.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    sessions.sort_by(|a, b| b.modified.total_cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
-    Discovered { sessions, skipped }
-}
-
-/// Look in each place on a thread of its own, and give what is found as it is found. Returns the databases that
-/// couldn't be read, and why.
-pub fn discover_each(env: &Env, include_sub: bool, give: impl Fn(Vec<Session>) + Sync) -> Vec<String> {
-    let (places, give) = (sources(env), &give);
-    let mut skipped = Vec::new();
+    let mut out = Discovered::default();
+    let places = sources(env);
     std::thread::scope(|scope| {
         let looks: Vec<_> = places
             .iter()
             .filter(|s| s.base.is_dir())
             .map(|s| {
-                scope.spawn(move || {
-                    let (mut found, mut skipped) = (Vec::new(), Vec::new());
-                    for f in s.files(include_sub) {
-                        match s.sessions(&f, include_sub) {
-                            Ok(some) => found.extend(some),
-                            Err(e) => skipped.push(e),
-                        }
-                    }
-                    if !found.is_empty() {
-                        give(found);
-                    }
-                    skipped
-                })
+                scope.spawn(move || s.files(include_sub).iter().map(|f| s.sessions(f, include_sub)).collect::<Vec<_>>())
             })
             .collect();
         for look in looks {
             match look.join() {
-                Ok(some) => skipped.extend(some),
+                Ok(found) => {
+                    for f in found {
+                        match f {
+                            Ok(s) => out.sessions.extend(s),
+                            Err(e) => out.skipped.push(e),
+                        }
+                    }
+                }
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
     });
-    skipped
+    out.sessions.sort_by(|a, b| b.modified.total_cmp(&a.modified));
+    out
 }
 
 /// The project folder a session ran in, if the harness records it.

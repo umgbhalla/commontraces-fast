@@ -9,10 +9,23 @@ use ct_cli::viewer;
 /// nothing.
 #[derive(Parser)]
 #[command(name = "ct", version)]
-struct Args {}
+struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Time finding the sessions on this machine, source by source
+    Bench,
+}
 
 fn main() -> ExitCode {
-    let Args {} = Args::parse();
+    let args = Args::parse();
+    if let Some(Command::Bench) = args.command {
+        viewer::bench::run(&Env::from_system());
+        return ExitCode::SUCCESS;
+    }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("ct shows sessions in a terminal, and this isn't one. Its other commands aren't here yet.");
         return ExitCode::from(2);

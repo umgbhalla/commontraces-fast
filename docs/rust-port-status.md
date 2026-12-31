@@ -10,10 +10,10 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 | Reading Cursor, Cursor's cli, OpenCode, Goose and Antigravity | crates/ct-cli/src/sqlite.rs | conformance/tests/machine.rs |
 | The gitleaks pass, and checking its release archive | crates/ct-gitleaks | conformance/tests/gitleaks.rs with the real gitleaks 8.30.1, crates/ct-gitleaks/tests/stand_in.rs for every way it can fail |
 | Row parsers for the reader, one per agent | crates/ct-core/src/view.rs, scan.rs | conformance/tests/view.rs: against the converters |
-| The viewer, stage 1 of docs/ct-viewer.md: `ct` lists every session and reads any of them | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; unit tests beside the code |
+| The viewer, stages 1 and 2 of docs/ct-viewer.md: `ct` lists every session and reads any of them | crates/ct-cli/src/viewer | crates/ct-cli/tests/viewer.rs: ct on a pty, its screen read by a terminal emulator; unit tests beside the code |
 
 ## Not there yet
-- The viewer's stages 2 to 5. The list and the open session show what was there when they were read: nothing is watched yet.
+- The viewer's stages 3 to 5. The list and the open session show what was there when they were read: nothing is watched yet.
 - `ct list`, cleaning a file from the command line, fetching gitleaks, the privacy model, and every other command. `ct` without a command is the viewer, and the only thing it does.
 - The test that a fake original install stays byte-identical for every command.
 
@@ -22,6 +22,10 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 - `CT_SEED`, `CT_CASES` and `CT_MACHINE` choose the seed and how much is made up.
 - conformance/tests/gitleaks.rs runs where gitleaks 8.30.1 is on PATH or `CT_GITLEAKS` names it. Elsewhere it is left out, and says so.
 - Record the fixtures with Python 3.14: `uv run --no-project --python 3.14 --with pytest python conformance/record.py`, and conformance/machine.py as its first lines say. Which characters are letters changes between Python versions.
+
+## Different from docs/ct-viewer.md
+- A catalog over 16 MB is read, not mapped: mapping a file needs unsafe code, which this workspace forbids. That is about 45,000 sessions.
+- A session whose file has only grown keeps its title on the screen while the title is read again. Without that, the row of a running session would flicker.
 
 ## Different from the Python, on purpose
 - Damaged data. Where a harness's file or database has something else in the place of text, the Python may hand it on as it is. ct refuses the session and says so.
@@ -36,17 +40,21 @@ What is done, what is missing, and where the Rust differs from the Python. The s
 ## Measured
 On the test Mac (10 cores), release build, generated data, 2026-12-31. Other work was running on the machine.
 
-The viewer, on a pty of 120x40, from a key to the last byte of the screen that answers it. 10,002 sessions, one of 1 GB and one with a line of 50 MB, files in the disk cache.
+The viewer, on a pty of 120x40, from a key to the last byte of the screen that answers it. 13,002 sessions: 10,002 files, one of 1 GB and one with a line of 50 MB, and 3,000 in an OpenCode database of 1.3 GB. Files in the disk cache.
 
-| Viewer, stage 1 | Median | Worst |
+| Viewer, stage 2 | Median | Worst |
 |---|---|---|
-| Start to first screen (15 starts; the first run of a new binary took 453 ms) | 24 ms | |
-| Start to the end of the 1 GB session beside the list (once) | 26 ms | |
-| Picking the 1 GB session or the 50 MB line, to its end on the screen | 2.1 ms | 29 ms |
+| First run, no catalog: first screen | 33 ms | 33 ms |
+| First run: the sessions of every source in the list (the first of the 8 runs was the slowest) | 55 ms | 813 ms |
+| Later starts: first screen, with every session checked | 9 ms | 19 ms |
+| Later starts: the end of the 1 GB session beside the list (once) | 11 ms | |
+| Picking the 1 GB session or the 50 MB line, to its end on the screen | 2.7 ms | 25 ms |
 | A page up in the 1 GB session | 0.9 ms | 1.1 ms |
-| Start and end of it, g and G | 5.7 ms | 6.6 ms |
-| A letter in the filter | 1.4 ms | 2.1 ms |
-| Memory with the 1 GB session open; after reading around in it | 19 MB | 75 MB |
+| Start and end of it, g and G | 5.7 ms | 8.6 ms |
+| A letter in the filter | 2.0 ms | 3.3 ms |
+| Memory with the 1 GB session open; after reading around in it | 15 MB | 69 MB |
+
+What made a first run slow: to tell which sessions of OpenCode and Goose are empty, the Python measures every message in their databases, and so did ct. On the 1.3 GB database that took 456 ms with the file cached. The viewer asks for one row of each session and takes its title and folder in the same question: 16 ms. `ct bench` prints the time each source takes on a machine.
 
 | What | Rust | Python |
 |---|---|---|

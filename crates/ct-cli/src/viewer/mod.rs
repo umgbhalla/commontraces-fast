@@ -1,14 +1,19 @@
 //! The list of every session on this machine, and the reader beside it. The design is docs/ct-viewer.md.
 //!
 //! The screen's thread owns all state and reads no files: it waits on one channel, takes all that is there, and
-//! draws once. Nothing here writes to a session or its folder.
+//! draws once. Nothing here writes to a session or its folder: the only file written is the catalog, in ct's own
+//! cache folder.
 
 pub mod app;
+pub mod bench;
+pub mod catalog;
+pub mod keeper;
 pub mod list;
 pub mod pane;
 pub mod session;
 pub mod term;
 pub mod text;
+pub mod tree;
 pub mod work;
 
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -59,8 +64,8 @@ fn signals(_: Sender<Msg>) -> std::io::Result<()> {
 pub fn run(env: &Env) -> std::io::Result<()> {
     let began = Instant::now();
     let (to, from) = channel();
-    work::find(env.clone(), to.clone());
-    let (ask, labels) = (work::reader(to.clone()), work::Labels::new(&to));
+    let (keeper, labels) = keeper::start(env, to.clone());
+    let ask = work::reader(to.clone());
     signals(to.clone())?;
     let gone = to.clone();
     let screen = term::Screen::open(move || {
@@ -79,7 +84,7 @@ pub fn run(env: &Env) -> std::io::Result<()> {
         for msg in from.try_iter() {
             app.handle(msg);
         }
-        if app.all_found() {
+        if app.is_checked() {
             drawn = true;
         }
         if !drawn {
@@ -89,11 +94,13 @@ pub fn run(env: &Env) -> std::io::Result<()> {
         for a in app.pane.asks.drain(..) {
             let _ = ask.send(a);
         }
-        if !app.unread.is_empty() {
-            labels.add(std::mem::take(&mut app.unread));
+        let unread = app.list.unread();
+        if !unread.is_empty() {
+            labels.first(&unread);
         }
-        labels.first(app.list.unread());
         screen.show(frame);
     }
+    drop(screen);
+    keeper::stop(&keeper);
     Ok(())
 }
